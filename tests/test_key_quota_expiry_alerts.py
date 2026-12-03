@@ -250,6 +250,9 @@ class TestKeyQuotaExpiryAndWalletBalance(unittest.TestCase):
             self.assertIn("*Wallet Balance*: `$39.7826 USD`", md)
             self.assertIn("*Local Bot Key Cap*: `$4.6027 USD` remaining", md)
             self.assertIn("*24h API Activity*: `68 reqs`", md)
+            self.assertIn("▓▓▓▓", md)  # visual quota bar
+            self.assertNotIn("*allegory* (`allegory`)", md)  # no redundant duplicate agent suffix
+            self.assertNotIn("next in `0s`", md)
             self.assertNotIn(MOCK_ADMIN, md)
             self.assertNotIn(MOCK_INF, md)
 

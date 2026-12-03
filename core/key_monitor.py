@@ -85,6 +85,20 @@ def _escape_tg_md(value: Any) -> str:
     return str(value or "").replace("`", "'").replace("*", "").replace("_", "-")
 
 
+def _quota_bar(pct: float, width: int = 8) -> str:
+    clamped = max(0.0, min(100.0, float(pct or 0.0)))
+    filled = int(round((clamped / 100.0) * width))
+    return ("▓" * filled) + ("░" * (width - filled))
+
+
+def _dedup_agent_tag(name: str, agent: str) -> str:
+    if not agent or agent == "shared":
+        return ""
+    if agent.lower().replace("_", "-") in str(name or "").lower().replace("_", "-"):
+        return ""
+    return f" → `{agent}`"
+
+
 EXPIRY_STAGE_ORDER = ["SET", "7D", "24H", "1H", "EXPIRED"]
 EXPIRY_STAGE_LABELS = {
     "SET": "🗓️ Expiration Set",
@@ -424,29 +438,32 @@ class KeyQuotaExpiryMonitor:
 
         if quota_alerts:
             lines.append("")
-            lines.append(f"📊 *Keys Crossing Quota Milestones ({len(quota_alerts)})*")
+            lines.append(f"📊 *Quota Milestones Crossed ({len(quota_alerts)})*")
             for qa in quota_alerts[:12]:
                 pct = qa["pct_used"]
                 icon = "🔴" if pct >= 95 else ("🟠" if pct >= 80 else ("🟡" if pct >= 50 else "🔵"))
                 safe_name = _escape_tg_md(qa["name"])
+                ag_tag = _dedup_agent_tag(qa["name"], qa["agent"])
+                bar = _quota_bar(pct)
                 lines.append(
-                    f"• {icon} *{safe_name}* (`{qa['masked']}` · `{qa['agent']}`)\n"
-                    f"  Used: `{pct:.1f}%` (`${qa['used']:.4f} / ${qa['limit']:.2f} {qa['currency']}` · `{qa['limit_period']}` · ≥`{qa['milestone']}%`)"
+                    f"{icon} `{bar} {pct:>5.1f}%` *{safe_name}* (`{qa['masked']}`){ag_tag}\n"
+                    f"   └ `${qa['used']:.2f} / ${qa['limit']:.2f} {qa['currency']}` · `{qa['limit_period']}` (≥`{qa['milestone']}%`)"
                 )
 
         if exp_alerts:
             lines.append("")
-            lines.append(f"⏳ *Expiring / Time-Limited Keys ({len(exp_alerts)})*")
+            lines.append(f"⏳ *Expiring Keys ({len(exp_alerts)})*")
             for ea in exp_alerts[:12]:
                 safe_name = _escape_tg_md(ea["name"])
+                ag_tag = _dedup_agent_tag(ea["name"], ea["agent"])
                 exp_short = str(ea["expires_at"])[:16].replace("T", " ") + " UTC"
                 lines.append(
-                    f"• {ea['stage_label']}: *{safe_name}* (`{ea['masked']}` · `{ea['agent']}`)\n"
-                    f"  Countdown: `{ea['countdown']}` (`{exp_short}`)"
+                    f"• {ea['stage_label']}: *{safe_name}* (`{ea['masked']}`){ag_tag}\n"
+                    f"   └ Countdown: `{ea['countdown']}` · `{exp_short}`"
                 )
 
         lines.append("")
-        lines.append("💡 _Tip: Tap_ *📊 Key Alerts* _or_ *🧠 Self-Improve* _below to tune milestones or inspect keys._")
+        lines.append("💡 _Tap_ *🔔 Key Alerts* _or_ *🧠 Self-Improve* _below to tune milestones._")
         return "\n".join(lines)
 
     @staticmethod
@@ -461,8 +478,8 @@ class KeyQuotaExpiryMonitor:
 
         lines = [
             "🔔 *KEY QUOTA (≥10%) & EXPIRATION WATCH*",
-            f"• *Alerts*: `{status_tag}` | *Milestones*: `{ms_str}`",
-            f"• *Inspected*: `{counts.get('total_inspected', 0)} keys` | *≥10% Quota*: `{counts.get('quota_watch_count', 0)}` | *Expiring*: `{counts.get('expiring_count', 0)}`",
+            f"• *Alerts*: `{status_tag}` · *Milestones*: `{ms_str}`",
+            f"• *Scanned*: `{counts.get('total_inspected', 0)} keys` · *≥10% Quota*: `{counts.get('quota_watch_count', 0)}` · *Expiring*: `{counts.get('expiring_count', 0)}`",
         ]
 
         lines.append("")
@@ -472,23 +489,27 @@ class KeyQuotaExpiryMonitor:
                 pct = qk["pct_used"]
                 icon = "🔴" if pct >= 95 else ("🟠" if pct >= 80 else ("🟡" if pct >= 50 else "🔵"))
                 safe_name = _escape_tg_md(qk["name"])
+                ag_tag = _dedup_agent_tag(qk["name"], qk["agent"])
+                bar = _quota_bar(pct)
                 lines.append(
-                    f"• {icon} *{safe_name}* (`{qk['masked']}` · `{qk['agent']}`): "
-                    f"`{pct:.1f}%` (`${qk['used']:.4f}/${qk['limit']:.2f}` `{qk['limit_period']}`)"
+                    f"{icon} `{bar} {pct:>5.1f}%` *{safe_name}* (`{qk['masked']}`){ag_tag}\n"
+                    f"   └ `${qk['used']:.2f} / ${qk['limit']:.2f}` (`{qk['limit_period']}`)"
                 )
         else:
-            lines.append("• None — all capped keys are currently under 10% usage.")
+            lines.append("• All capped keys are currently under 10% usage.")
 
         lines.append("")
         lines.append(f"⏳ *Keys With Expiration Set ({len(e_keys)})*")
         if e_keys:
             for ek in e_keys[:12]:
                 safe_name = _escape_tg_md(ek["name"])
+                ag_tag = _dedup_agent_tag(ek["name"], ek["agent"])
                 exp_short = str(ek["expires_at"])[:16].replace("T", " ") + " UTC"
                 lines.append(
-                    f"• {ek['stage_label']}: *{safe_name}* (`{ek['masked']}` · `{ek['agent']}`) — `{ek['countdown']}` (`{exp_short}`)"
+                    f"• {ek['stage_label']}: *{safe_name}* (`{ek['masked']}`){ag_tag}\n"
+                    f"   └ `{ek['countdown']}` (`{exp_short}`)"
                 )
         else:
-            lines.append("• None — no active keys have an expiration date set.")
+            lines.append("• No active keys have an expiration date set.")
 
         return "\n".join(lines)
