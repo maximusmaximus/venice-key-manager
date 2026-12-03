@@ -1503,6 +1503,74 @@ class KeyVault:
             out.append(dict(ev))
         return out
 
+    # --- Key Quota (>=10%) & Expiration Alert Settings / State ---
+
+    def get_key_alert_settings(self) -> Dict[str, Any]:
+        """Returns notification settings for key quota milestones and expiration alerts."""
+        raw = self.data.get("key_alert_settings", {})
+        milestones_raw = raw.get("quota_milestones") or [10, 50, 80, 100]
+        milestones = sorted({
+            max(1, min(100, int(m)))
+            for m in milestones_raw
+            if isinstance(m, (int, float)) or str(m).isdigit()
+        }) or [10, 50, 80, 100]
+        return {
+            "enabled": bool(raw.get("enabled", True)),
+            "min_quota_pct": float(raw.get("min_quota_pct", 10.0)),
+            "quota_milestones": milestones,
+            "notify_on_expiration_set": bool(raw.get("notify_on_expiration_set", True)),
+            "expiry_windows_hours": raw.get("expiry_windows_hours") or [168, 24, 1, 0],
+            "alerts_sent_count": int(raw.get("alerts_sent_count", 0)),
+            "last_checked_at": raw.get("last_checked_at"),
+            "last_alert_at": raw.get("last_alert_at"),
+        }
+
+    def set_key_alert_settings(
+        self,
+        enabled: Optional[bool] = None,
+        quota_milestones: Optional[List[int]] = None,
+        notify_on_expiration_set: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Updates persistent key quota & expiration notification settings."""
+        current = self.get_key_alert_settings()
+        if enabled is not None:
+            current["enabled"] = bool(enabled)
+        if quota_milestones is not None:
+            cleaned = sorted({
+                max(1, min(100, int(m)))
+                for m in quota_milestones
+                if isinstance(m, (int, float)) or str(m).isdigit()
+            })
+            if cleaned:
+                current["quota_milestones"] = cleaned
+                current["min_quota_pct"] = float(min(cleaned))
+        if notify_on_expiration_set is not None:
+            current["notify_on_expiration_set"] = bool(notify_on_expiration_set)
+        self.data["key_alert_settings"] = current
+        self._save(force=True, create_snapshot=False)
+        return self.get_key_alert_settings()
+
+    def get_key_alert_states(self) -> Dict[str, Dict[str, Any]]:
+        """Returns per-key deduplication state for quota milestones & expiration stages."""
+        raw = self.data.get("telemetry", {}).get("key_alert_states", {})
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def update_key_alert_states(
+        self,
+        states: Dict[str, Dict[str, Any]],
+        dispatched_count: int = 0,
+    ) -> None:
+        """Persists updated per-key alert deduplication states and check timestamps."""
+        now_iso = datetime.utcnow().isoformat() + "Z"
+        self.data.setdefault("telemetry", {})["key_alert_states"] = dict(states)
+        settings = self.get_key_alert_settings()
+        settings["last_checked_at"] = now_iso
+        if dispatched_count > 0:
+            settings["last_alert_at"] = now_iso
+            settings["alerts_sent_count"] = int(settings.get("alerts_sent_count", 0)) + int(dispatched_count)
+        self.data["key_alert_settings"] = settings
+        self._save(force=True, create_snapshot=False)
+
 
 def _parse_iso(iso_str: Optional[str]) -> Optional[datetime]:
     if not iso_str:

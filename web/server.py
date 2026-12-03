@@ -41,6 +41,7 @@ from core.mesh import FleetMeshManager
 from core.tunnel import CloudflareTunnelManager
 from core.supervisor import ServiceSupervisor
 from core.guard import KeyCreationGuard
+from core.key_monitor import KeyQuotaExpiryMonitor
 from core.reporter import AgentInferenceReporter
 
 logger = logging.getLogger("venice_web")
@@ -472,7 +473,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ helpers
     def _balance_status(self, client: VeniceClient) -> Dict[str, Any]:
         thresholds = self.vault.get_balance_thresholds()
+        ro_admin = self.vault.get_venice_admin_key() or self.vault.get_venice_admin_key(caller_agent="v3n15PE_bot")
         st = client.check_balance_status(
+            admin_key=ro_admin or None,
             low_threshold_usd=thresholds.get("low_usd", 1.0),
             out_threshold_usd=thresholds.get("out_usd", 0.05)
         )
@@ -683,6 +686,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             report = reporter.generate_report()
             report["history"] = self.vault.get_report_history(limit=20)
             return self._send_json(redact(report))
+
+        if path == "/api/keys/alerts":
+            mon = KeyQuotaExpiryMonitor(vault=self.vault)
+            return self._send_json(redact(mon.evaluate(commit_state=False)))
 
         return self._send_json({"success": False, "error": "Endpoint not found"}, status=404)
 
@@ -1155,6 +1162,44 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 "error": None if ok else (tg_res.get("error") or tg_res.get("description") or "Telegram send failed"),
                 "report": redact(report),
             }, status=200 if ok else 502)
+
+        if path == "/api/keys/alerts/settings":
+            enabled = body.get("enabled")
+            milestones = body.get("quota_milestones")
+            notify_set = body.get("notify_on_expiration_set")
+            updated = self.vault.set_key_alert_settings(
+                enabled=bool(enabled) if enabled is not None else None,
+                quota_milestones=list(milestones) if isinstance(milestones, list) else None,
+                notify_on_expiration_set=bool(notify_set) if notify_set is not None else None,
+            )
+            return self._send_json({"success": True, "settings": updated})
+
+        if path == "/api/keys/alerts/send":
+            from telegram.bot import VeniceTelegramBot
+            bot = VeniceTelegramBot(vault=self.vault)
+            if not bot.authorized_chat_id or not bot.token:
+                return self._send_json({
+                    "success": False,
+                    "error": "Authorized Telegram chat_id or master bot token not configured."
+                }, status=400)
+            force_all = bool(body.get("force_all", True))
+            res = bot.check_and_notify_key_alerts(force_notify_all=force_all)
+            pending = res.get("pending_notifications") or []
+            if not pending:
+                txt = bot.key_monitor.format_status_markdown(res)
+                tg_res = bot.send_message(bot.authorized_chat_id, txt, reply_markup=bot.key_alerts_keyboard())
+                ok = bool(tg_res.get("ok"))
+                return self._send_json({
+                    "success": ok,
+                    "dispatched_count": 0,
+                    "snapshot_sent": ok,
+                    "alerts": redact(res),
+                }, status=200 if ok else 502)
+            return self._send_json({
+                "success": True,
+                "dispatched_count": len(pending),
+                "alerts": redact(res),
+            })
 
         if path == "/api/service/restart":
             return self._send_json(self._supervisor().request_restart())

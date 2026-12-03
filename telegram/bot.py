@@ -32,6 +32,7 @@ from core.tiers import (
 )
 from core.supervisor import ServiceSupervisor
 from core.guard import KeyCreationGuard, GuardResult
+from core.key_monitor import KeyQuotaExpiryMonitor
 from core.reporter import AgentInferenceReporter
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -43,6 +44,7 @@ class VeniceTelegramBot:
         self.vault = vault or KeyVault()
         self.bot_agent_name = "v3n15PE_bot"
         self.guard = KeyCreationGuard(self.vault)
+        self.key_monitor = KeyQuotaExpiryMonitor(vault=self.vault)
         self.reporter = AgentInferenceReporter(vault=self.vault)
         self.tg_manager = TelegramAgentManager(self.vault)
         self.mesh = FleetMeshManager(self.vault)
@@ -53,6 +55,8 @@ class VeniceTelegramBot:
         self.last_update_id = 0
         self.last_balance_check_time = 0.0
         self.balance_check_interval = 600  # Check every 10 minutes
+        self.last_key_alert_check_time = 0.0
+        self.key_alert_check_interval = 600  # Check key quotas (>=10%) & expirations every 10 minutes
         self.last_report_check_time = 0.0
         self.report_check_interval = 60    # Evaluate scheduled report due every 60s
         last_alert = self.vault.get_last_balance_alert_state()
@@ -222,6 +226,39 @@ class VeniceTelegramBot:
             logger.info("Dispatched agent inference report to authorized Telegram chat.")
         return report
 
+    def check_and_notify_key_alerts(self, force_notify_all: bool = False) -> Dict[str, Any]:
+        """
+        Proactively checks all Venice keys, sub-keys, and allocations for:
+        - Quota consumption crossing >= 10% milestones (10%, 50%, 80%, 100%)
+        - Expiration set / countdown windows (SET, 7D, 24H, 1H, EXPIRED)
+        Dispatches deduplicated Telegram notifications to authorized_chat_id.
+        """
+        self.last_key_alert_check_time = time.time()
+        preview = self.key_monitor.evaluate(
+            caller_agent=self.bot_agent_name,
+            commit_state=False,
+            force_notify_all=force_notify_all,
+        )
+        pending = preview.get("pending_notifications") or []
+        if not pending or not self.authorized_chat_id:
+            return preview
+
+        msg_txt = self.key_monitor.format_telegram_alert(pending)
+        res = self.send_message(
+            self.authorized_chat_id,
+            msg_txt,
+            reply_markup=self.key_alerts_keyboard(),
+        )
+        if res.get("ok"):
+            # Commit deduplication state only after Telegram delivery succeeds
+            self.key_monitor.evaluate(
+                caller_agent=self.bot_agent_name,
+                commit_state=True,
+                force_notify_all=force_notify_all,
+            )
+            logger.info(f"Dispatched {len(pending)} key quota/expiration alert(s) to Telegram.")
+        return preview
+
     def _send_request(self, method: str, payload: Dict[str, Any], _retried: bool = False) -> Dict[str, Any]:
         url = f"{self.api_url}/{method}"
         try:
@@ -289,6 +326,72 @@ class VeniceTelegramBot:
 
     # --- Menus & Keyboards ---
 
+    def key_alerts_keyboard(self) -> Dict[str, Any]:
+        cfg = self.vault.get_key_alert_settings()
+        enabled = cfg.get("enabled", True)
+        toggle_lbl = "⏸️ Pause Key Alerts" if enabled else "▶️ Enable Key Alerts"
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 Refresh Watch", "callback_data": "menu_key_alerts"},
+                    {"text": toggle_lbl, "callback_data": "key_alerts_toggle"}
+                ],
+                [
+                    {"text": "📣 Send Alert Snapshot", "callback_data": "key_alerts_push_now"},
+                    {"text": "🧠 Self-Improve", "callback_data": "menu_self_improve"}
+                ],
+                [
+                    {"text": "📈 Full Inference Report", "callback_data": "menu_report"},
+                    {"text": "« Main Dashboard", "callback_data": "menu_main"}
+                ]
+            ]
+        }
+
+    def self_improve_keyboard(self) -> Dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "📊 10/50/80/100%", "callback_data": "si_ms_prog"},
+                    {"text": "🎯 10% Once", "callback_data": "si_ms_single"},
+                    {"text": "📏 Every 10%", "callback_data": "si_ms_fine"}
+                ],
+                [
+                    {"text": "💰 Low < $2", "callback_data": "si_low_2"},
+                    {"text": "💰 Low < $5", "callback_data": "si_low_5"},
+                    {"text": "💰 Low < $10", "callback_data": "si_low_10"}
+                ],
+                [
+                    {"text": "⏱️ Rpt 2h", "callback_data": "si_cad_2"},
+                    {"text": "⏱️ Rpt 6h", "callback_data": "si_cad_6"},
+                    {"text": "⏱️ Rpt 12h", "callback_data": "si_cad_12"}
+                ],
+                [
+                    {"text": "🔔 View Key Alerts", "callback_data": "menu_key_alerts"},
+                    {"text": "« Main Dashboard", "callback_data": "menu_main"}
+                ]
+            ]
+        }
+
+    def render_self_improve_text(self, notice: str = "") -> str:
+        ka_cfg = self.vault.get_key_alert_settings()
+        bal_cfg = self.vault.get_balance_thresholds()
+        rpt_cfg = self.vault.get_report_settings()
+        eval_res = self.key_monitor.evaluate(caller_agent=self.bot_agent_name, commit_state=False)
+        counts = eval_res.get("counts", {})
+        ms_str = ", ".join(f"{m}%" for m in (ka_cfg.get("quota_milestones") or [10, 50, 80, 100]))
+        banner = f"✅ *{notice}*\n\n" if notice else ""
+        return (
+            f"🧠 *SELF-IMPROVE // INTERACTIVE TUNING Q&A*\n\n"
+            f"{banner}"
+            f"Live Audit: `{counts.get('total_inspected', 0)}` keys scanned · "
+            f"`{counts.get('quota_watch_count', 0)}` keys ≥10% quota · "
+            f"`{counts.get('expiring_count', 0)}` expiring.\n\n"
+            f"Tap your preferred answers below to self-tune alerts & reporting:\n"
+            f"1️⃣ *Key Quota Milestones*: `{ms_str}`\n"
+            f"2️⃣ *Low Wallet Warning*: `< ${bal_cfg.get('low_usd', 1.0):.2f} USD`\n"
+            f"3️⃣ *Auto-Report Cadence*: `Every {rpt_cfg.get('interval_hours', 6.0):g}h`"
+        )
+
     def report_keyboard(self) -> Dict[str, Any]:
         sched = self.vault.get_report_settings()
         enabled = sched.get("enabled", True)
@@ -306,6 +409,10 @@ class VeniceTelegramBot:
                     {"text": "⏱️ 24h", "callback_data": "rpt_sched_24"}
                 ],
                 [
+                    {"text": "🔔 Key Alerts (≥10%)", "callback_data": "menu_key_alerts"},
+                    {"text": "🧠 Self-Improve", "callback_data": "menu_self_improve"}
+                ],
+                [
                     {"text": "« Back to Main Dashboard", "callback_data": "menu_main"}
                 ]
             ]
@@ -317,6 +424,10 @@ class VeniceTelegramBot:
                 [
                     {"text": "💰 Balances & Tier", "callback_data": "menu_balance"},
                     {"text": "📈 Inference Report", "callback_data": "menu_report"}
+                ],
+                [
+                    {"text": "🔔 Key Alerts (≥10% / Exp)", "callback_data": "menu_key_alerts"},
+                    {"text": "🧠 Self-Improve", "callback_data": "menu_self_improve"}
                 ],
                 [
                     {"text": "🔑 Venice Keys", "callback_data": "menu_keys"},
@@ -448,6 +559,70 @@ class VeniceTelegramBot:
             txt = self.reporter.format_telegram_markdown(report, scheduled=False)
             self.edit_message(chat_id, msg_id, txt, reply_markup=self.report_keyboard())
 
+        elif data == "menu_key_alerts":
+            self.answer_callback(cb_id, "Scanning key quotas & expirations...")
+            eval_res = self.key_monitor.evaluate(caller_agent=self.bot_agent_name, commit_state=False)
+            txt = self.key_monitor.format_status_markdown(eval_res)
+            self.edit_message(chat_id, msg_id, txt, reply_markup=self.key_alerts_keyboard())
+
+        elif data == "key_alerts_toggle":
+            cur = self.vault.get_key_alert_settings()
+            new_en = not cur.get("enabled", True)
+            self.vault.set_key_alert_settings(enabled=new_en)
+            self.answer_callback(cb_id, "Key alerts enabled" if new_en else "Key alerts paused")
+            eval_res = self.key_monitor.evaluate(caller_agent=self.bot_agent_name, commit_state=False)
+            txt = self.key_monitor.format_status_markdown(eval_res)
+            self.edit_message(chat_id, msg_id, txt, reply_markup=self.key_alerts_keyboard())
+
+        elif data == "key_alerts_push_now":
+            self.answer_callback(cb_id, "Dispatching key alert snapshot...")
+            res = self.check_and_notify_key_alerts(force_notify_all=True)
+            cnt = len(res.get("pending_notifications") or [])
+            if cnt == 0:
+                eval_res = self.key_monitor.evaluate(caller_agent=self.bot_agent_name, commit_state=False)
+                self.edit_message(
+                    chat_id,
+                    msg_id,
+                    self.key_monitor.format_status_markdown(eval_res),
+                    reply_markup=self.key_alerts_keyboard(),
+                )
+
+        elif data == "menu_self_improve":
+            self.answer_callback(cb_id)
+            self.edit_message(
+                chat_id,
+                msg_id,
+                self.render_self_improve_text(),
+                reply_markup=self.self_improve_keyboard(),
+            )
+
+        elif data.startswith("si_"):
+            notice = ""
+            if data == "si_ms_prog":
+                self.vault.set_key_alert_settings(enabled=True, quota_milestones=[10, 50, 80, 100])
+                notice = "Quota milestones set to progressive 10%, 50%, 80%, 100%"
+            elif data == "si_ms_single":
+                self.vault.set_key_alert_settings(enabled=True, quota_milestones=[10])
+                notice = "Quota alerts set to single 10% threshold per period"
+            elif data == "si_ms_fine":
+                self.vault.set_key_alert_settings(enabled=True, quota_milestones=[10, 20, 30, 40, 50, 60, 70, 80, 90, 100])
+                notice = "Quota milestones set to every 10% step"
+            elif data.startswith("si_low_"):
+                val = float(data[len("si_low_"):])
+                self.vault.set_balance_thresholds(low_usd=val)
+                notice = f"Low-wallet warning threshold set to < ${val:.2f} USD"
+            elif data.startswith("si_cad_"):
+                hrs = float(data[len("si_cad_"):])
+                self.vault.set_report_settings(enabled=True, interval_hours=hrs)
+                notice = f"Scheduled inference report cadence set to every {hrs:g}h"
+            self.answer_callback(cb_id, notice or "Updated")
+            self.edit_message(
+                chat_id,
+                msg_id,
+                self.render_self_improve_text(notice=notice),
+                reply_markup=self.self_improve_keyboard(),
+            )
+
         elif data == "menu_balance":
             self.answer_callback(cb_id)
             thresholds = self.vault.get_balance_thresholds()
@@ -456,14 +631,15 @@ class VeniceTelegramBot:
                 out_threshold_usd=thresholds.get("out_usd", 0.05)
             )
             res = client.get_rate_limits()
-            if res.get("success"):
-                balances = res.get("balances", {})
-                usd = balances.get("USD", 0)
-                diem = balances.get("DIEM", 0)
-                bundled = balances.get("BUNDLED_CREDITS", 0)
-                tier = res.get("apiTier", {})
-                exp = res.get("keyExpiration") or "Unlimited"
-                epoch = res.get("nextEpochBegins") or "N/A"
+            if bal_status.get("success") or res.get("success"):
+                usd = float(bal_status.get("usd", 0.0) or 0.0)
+                diem = float(bal_status.get("diem", 0.0) or 0.0)
+                bundled = float(bal_status.get("bundled_credits", 0.0) or 0.0)
+                bot_cap = bal_status.get("bot_key_remaining_usd")
+                bal_lbl = "Wallet Balance" if bal_status.get("balance_source") == "billing_wallet" else "USD Balance"
+                tier = (res.get("apiTier") or {}) if res.get("success") else {"id": bal_status.get("api_tier", "paid")}
+                exp = (res.get("keyExpiration") if res.get("success") else None) or "Unlimited"
+                epoch = bal_status.get("next_epoch_begins") or (res.get("nextEpochBegins") if res.get("success") else None) or "N/A"
                 badge = bal_status.get("badge", "🟢 HEALTHY")
 
                 warn_line = ""
@@ -472,11 +648,16 @@ class VeniceTelegramBot:
                 elif bal_status.get("is_low"):
                     warn_line = f"\n🟡 *WARNING: Credits running low (< ${thresholds.get('low_usd', 1.0):.2f}).*"
 
+                cap_line = ""
+                if bot_cap is not None and abs(float(bot_cap) - usd) > 0.01:
+                    cap_line = f"• *Local Bot Key Cap*: `${float(bot_cap):.4f} USD` remaining\n"
+
                 txt = (
                     f"💰 *Venice.ai Account Balances*\n\n"
                     f"• *Status*: {badge}{warn_line}\n"
-                    f"• *USD Balance*: `${usd:.4f}`\n"
+                    f"• *{bal_lbl}*: `${usd:.4f} USD`\n"
                     f"• *DIEM Token*: `{diem:.2f}`\n"
+                    f"{cap_line}"
                     f"• *Bundled Credits*: `{bundled}`\n"
                     f"• *Tier ID*: `{tier.get('id', 'paid')}` (Charged: `{tier.get('isCharged')}`)\n"
                     f"• *Key Expiration*: `{exp}`\n"
@@ -484,9 +665,13 @@ class VeniceTelegramBot:
                     f"⚡ Local Key Management & Swarm Provisioning remain 100% operational!"
                 )
             else:
-                txt = f"❌ *Failed to fetch balances*: `{res.get('error')}`"
+                txt = f"❌ *Failed to fetch balances*: `{bal_status.get('error') or res.get('error')}`"
             kb = {
                 "inline_keyboard": [
+                    [
+                        {"text": "🔔 Key Alerts (≥10%)", "callback_data": "menu_key_alerts"},
+                        {"text": "🧠 Self-Improve", "callback_data": "menu_self_improve"}
+                    ],
                     [{"text": "💳 Add Credits (venice.ai)", "url": "https://venice.ai/settings/api"}],
                     [{"text": "« Back to Main Dashboard", "callback_data": "menu_main"}]
                 ]
@@ -1510,11 +1695,20 @@ class VeniceTelegramBot:
         else:
             status_desc = "🟢 *STATUS: HEALTHY & FULLY OPERATIONAL*"
 
+        bal_lbl = "Wallet Balance" if bal_status.get("balance_source") == "billing_wallet" else "USD Balance"
+        bot_cap = bal_status.get("bot_key_remaining_usd")
+        cap_line = (
+            f"• *Local Bot Key Cap*: `${float(bot_cap):.4f} USD` remaining\n"
+            if (bot_cap is not None and abs(float(bot_cap) - float(usd)) > 0.01)
+            else ""
+        )
+
         txt = (
             f"💰 *Venice.ai Account Balances*:\n\n"
             f"• *Inference Health*: {badge}\n"
-            f"• *USD Balance*: `${usd:.4f}`\n"
+            f"• *{bal_lbl}*: `${usd:.4f} USD`\n"
             f"• *DIEM Token*: `{diem:.2f}`\n"
+            f"{cap_line}"
             f"• *Tier*: `{tier}`\n\n"
             f"{status_desc}\n\n"
             f"⚡ *Local Resilience*: Key management, agent sub-keys, and Cloud DNS allocation claim links remain 100% operational locally!"
@@ -1690,9 +1884,18 @@ class VeniceTelegramBot:
         t = text.lower().strip()
         logger.info(f"Processing natural language message from {chat_id}: {text[:60]}")
 
-        # Intent 0: Agent Inference / Usage Report
+        # Intent 0: Agent Inference / Usage Report & Key Quota/Expiry Watch
         if any(w in t for w in ["inference report", "agent report", "usage report", "spend report", "report on the agent", "report on agent", "daily report"]):
             self._handle_report_command(chat_id)
+            return
+
+        if any(w in t for w in ["expiring key", "expiring keys", "key alert", "key alerts", "10% quota", "quota alert", "keys expiring"]):
+            eval_res = self.key_monitor.evaluate(caller_agent=self.bot_agent_name, commit_state=False)
+            self.send_message(chat_id, self.key_monitor.format_status_markdown(eval_res), reply_markup=self.key_alerts_keyboard())
+            return
+
+        if any(w in t for w in ["self improve", "self-improve", "optimize settings", "tune alerts"]):
+            self.send_message(chat_id, self.render_self_improve_text(), reply_markup=self.self_improve_keyboard())
             return
 
         # Intent 1: Mint Allocation / Cloud DNS link
@@ -2188,6 +2391,21 @@ class VeniceTelegramBot:
         elif cmd in ("/report_schedule", "/schedule_report"):
             self._handle_report_schedule_command(chat_id, text)
 
+        elif cmd in ("/key_alerts", "/expiring", "/quotas", "/key_watch"):
+            eval_res = self.key_monitor.evaluate(caller_agent=self.bot_agent_name, commit_state=False)
+            self.send_message(
+                chat_id,
+                self.key_monitor.format_status_markdown(eval_res),
+                reply_markup=self.key_alerts_keyboard(),
+            )
+
+        elif cmd in ("/self_improve", "/optimize"):
+            self.send_message(
+                chat_id,
+                self.render_self_improve_text(),
+                reply_markup=self.self_improve_keyboard(),
+            )
+
         elif cmd == "/service_status" or cmd == "/status":
             supervisor = ServiceSupervisor()
             st = supervisor.get_status()
@@ -2282,6 +2500,11 @@ class VeniceTelegramBot:
             logger.error(f"Initial balance check error: {self._redact_log(e)}")
 
         try:
+            self.check_and_notify_key_alerts()
+        except Exception as e:
+            logger.error(f"Initial key quota/expiry check error: {self._redact_log(e)}")
+
+        try:
             self.check_and_send_scheduled_report()
         except Exception as e:
             logger.error(f"Initial scheduled report check error: {self._redact_log(e)}")
@@ -2291,6 +2514,9 @@ class VeniceTelegramBot:
                 now_t = time.time()
                 if now_t - self.last_balance_check_time > self.balance_check_interval:
                     self.check_and_notify_balance()
+
+                if now_t - self.last_key_alert_check_time > self.key_alert_check_interval:
+                    self.check_and_notify_key_alerts()
 
                 if now_t - self.last_report_check_time > self.report_check_interval:
                     self.check_and_send_scheduled_report()

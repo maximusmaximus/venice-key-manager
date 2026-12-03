@@ -41,6 +41,7 @@ from telegram.bot import VeniceTelegramBot
 from mcp.server import VeniceMCPServer
 from core.tunnel import CloudflareTunnelManager
 from core.supervisor import ServiceSupervisor
+from core.key_monitor import KeyQuotaExpiryMonitor
 from core.reporter import AgentInferenceReporter
 
 
@@ -85,29 +86,34 @@ def handle_cli_commands(args):
     if args.command == "venice":
         if args.subcommand == "balance":
             thresholds = vault.get_balance_thresholds()
+            ro_admin = vault.get_venice_admin_key() or vault.get_venice_admin_key(caller_agent="v3n15PE_bot")
             status_info = client.check_balance_status(
+                admin_key=ro_admin or None,
                 low_threshold_usd=thresholds.get("low_usd", 1.0),
                 out_threshold_usd=thresholds.get("out_usd", 0.05)
             )
             res = client.get_rate_limits()
-            if res.get("success"):
-                b = res.get("balances", {})
-                t = res.get("apiTier", {})
-                usd = float(b.get("USD", 0) or 0)
+            if status_info.get("success") or res.get("success"):
+                t = (res.get("apiTier") or {}) if res.get("success") else {"id": status_info.get("api_tier", "paid")}
+                usd = float(status_info.get("usd", 0.0) or 0.0)
+                bot_cap = status_info.get("bot_key_remaining_usd")
+                lbl = "Wallet Balance:" if status_info.get("balance_source") == "billing_wallet" else "USD Balance:   "
                 print(f"\n💰 Venice.ai Account Balances:")
-                print(f"  Health Status:    {status_info.get('badge')}")
-                print(f"  USD Balance:      ${usd:.4f}")
-                print(f"  DIEM Token:       {b.get('DIEM', 0):.2f}")
-                print(f"  Bundled Credits:  {b.get('BUNDLED_CREDITS', 0)}")
-                print(f"  Subscription Tier: {t.get('id', 'paid').upper()}")
-                print(f"  Next Reset Epoch:  {res.get('nextEpochBegins')}")
+                print(f"  Health Status:     {status_info.get('badge')}")
+                print(f"  {lbl:<18} ${usd:.4f} USD")
+                print(f"  DIEM Token:        {float(status_info.get('diem', 0.0) or 0.0):.2f}")
+                if bot_cap is not None and abs(float(bot_cap) - usd) > 0.01:
+                    print(f"  Bot Key Cap:       ${float(bot_cap):.4f} USD remaining")
+                print(f"  Bundled Credits:   {status_info.get('bundled_credits', 0)}")
+                print(f"  Subscription Tier: {str(t.get('id', 'paid')).upper()}")
+                print(f"  Next Reset Epoch:  {status_info.get('next_epoch_begins') or res.get('nextEpochBegins')}")
                 if status_info.get("warning"):
-                    print(f"  ⚠️ Warning:       {status_info.get('warning')}")
-                    print(f"  👉 Top up:        {status_info.get('recharge_url')}\n")
+                    print(f"  ⚠️ Warning:        {status_info.get('warning')}")
+                    print(f"  👉 Top up:         {status_info.get('recharge_url')}\n")
                 else:
                     print()
             else:
-                print(f"\n❌ Error fetching balances: {res.get('error')}\n")
+                print(f"\n❌ Error fetching balances: {status_info.get('error') or res.get('error')}\n")
 
         elif args.subcommand == "keys":
             admin_key = vault.get_venice_admin_key()
@@ -328,6 +334,25 @@ def handle_cli_commands(args):
             else:
                 print("⚠️ Authorized Telegram chat_id or master bot token not configured.\n")
 
+    elif args.command == "key-alerts":
+        import json as _json
+        mon = KeyQuotaExpiryMonitor(vault=vault)
+        if getattr(args, "send", False):
+            bot = VeniceTelegramBot(vault=vault)
+            eval_res = bot.check_and_notify_key_alerts(force_notify_all=getattr(args, "force", False))
+            if getattr(args, "json", False):
+                print(_json.dumps(eval_res, indent=2))
+            else:
+                print("\n" + mon.format_status_markdown(eval_res) + "\n")
+                sent_cnt = len(eval_res.get("pending_notifications") or [])
+                print(f"✅ Dispatched {sent_cnt} pending key alert(s) to Telegram.\n")
+        else:
+            eval_res = mon.evaluate(commit_state=False)
+            if getattr(args, "json", False):
+                print(_json.dumps(eval_res, indent=2))
+            else:
+                print("\n" + mon.format_status_markdown(eval_res) + "\n")
+
 
 def main():
     parser = argparse.ArgumentParser(description="Venice & Telegram Key Management Suite")
@@ -385,6 +410,11 @@ def main():
     rpt_parser.add_argument("--interval", type=float, default=None, help="Set scheduled report interval in hours")
     rpt_parser.add_argument("--enable", action="store_true", help="Enable scheduled Telegram reports")
     rpt_parser.add_argument("--disable", action="store_true", help="Pause scheduled Telegram reports")
+
+    ka_parser = subparsers.add_parser("key-alerts", help="Inspect or send >=10% key quota & expiration notifications")
+    ka_parser.add_argument("--json", action="store_true", help="Output structured JSON")
+    ka_parser.add_argument("--send", action="store_true", help="Dispatch pending alerts to Telegram")
+    ka_parser.add_argument("--force", action="store_true", help="Re-notify all active >=10% quota & expiring keys")
 
     args = parser.parse_args()
 

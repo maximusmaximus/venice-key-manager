@@ -120,6 +120,7 @@ class TestAgentInferenceReporter(unittest.TestCase):
             "accessPermitted": True,
             "nextEpochBegins": "2026-11-11T00:00:00Z",
         }
+        mc.get_usage_history_24h.return_value = {"success": False}
         mc.list_keys.return_value = {
             "success": True,
             "count": 2,

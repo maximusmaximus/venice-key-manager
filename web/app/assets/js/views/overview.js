@@ -39,7 +39,7 @@ export async function render(root, ctx) {
 
     out.push(h('div', { class: 'grid grid-2' },
       card({
-        title: 'Venice balance',
+        title: b.balance_source === 'billing_wallet' ? 'Venice wallet balance' : 'Venice balance',
         sub: `Thresholds: low < ${fmtUSD((b.thresholds || {}).low_usd)} · out ≤ ${fmtUSD((b.thresholds || {}).out_usd)}`,
         actions: [badge(b.status || 'UNKNOWN')],
         body: h('div', { class: 'stack-sm' },
@@ -47,11 +47,14 @@ export async function render(root, ctx) {
             h('span', { class: 'amount', text: fmtUSD(b.usd, 4) }), h('span', { class: 'muted', text: 'USD' })),
           h('div', { class: 'stat-grid' },
             stat('DIEM', fmtNum(b.diem)),
-            stat('Bundled credits', fmtNum(b.bundled_credits)),
+            (b.bot_key_remaining_usd !== null && b.bot_key_remaining_usd !== undefined && Math.abs(Number(b.bot_key_remaining_usd) - Number(b.usd || 0)) > 0.01)
+              ? stat('Bot key cap', fmtUSD(b.bot_key_remaining_usd, 4), 'Local key remaining')
+              : stat('Bundled credits', fmtNum(b.bundled_credits)),
             stat('API tier', String(b.api_tier || '—').toUpperCase())),
           b.error ? notice(`Balance check failed: ${b.error}`, 'warn') : null,
           h('div', { class: 'row' },
             h('a', { class: 'btn btn-sm', href: b.recharge_url || 'https://venice.ai/settings/api', target: '_blank', rel: 'noopener noreferrer' }, 'Venice billing'),
+            h('a', { class: 'btn btn-sm btn-ghost', href: '#/reports' }, 'Key alerts & reports'),
             h('a', { class: 'btn btn-sm btn-ghost', href: '#/settings' }, 'Alert thresholds'))),
       }),
       card({

@@ -65,7 +65,7 @@ service exposes — the same operations available over Telegram and MCP.
 | Route | What it does |
 |---|---|
 | `#/overview` | Balance health (OK / LOW / OUT), service + bot + tunnel status, allocation counts |
-| `#/reports` | Per-agent inference telemetry, 7-day key spend, USD delta tracking, guard quotas, keep-alive uptime, and scheduled Telegram auto-reports |
+| `#/reports` | True Venice wallet balance (`/billing/balance`), 24h account-wide API calls/tokens (`/billing/usage-history`), auto-grouped project spend, `>=10%` key quota & expiration watch, Self-Improve Q&A tuning, and scheduled Telegram auto-reports |
 | `#/keys` | Venice keys, validation, deploy to agent configs, delegated sub-keys ($0.25 default cap) |
 | `#/allocations` | Mint allocations, copy the `https://venice.vmu.cash/claim/<token>` link, agent instructions + MCP snippet, inspect / revoke / delete |
 | `#/playground` | Light inference against any model tier (`xs`–`xl`) |
@@ -88,11 +88,15 @@ service exposes — the same operations available over Telegram and MCP.
   `POST /api/reports/settings`, `/api/reports/send`, `/api/balance/thresholds`, `/api/pairing/rotate`, `/api/subkeys/remove`, `/api/agent_bots/remove`,
   `/api/mcp/call` (`{name, arguments}`) and `/api/mcp/rpc` (raw MCP JSON-RPC over HTTP).
 
-### 📈 Agent Inference Reporting & 24/7 Keep-Alive
-* **Scheduled Telegram Auto-Reports**: The bot daemon (`@v3n15PE_bot`) automatically delivers recurring agent inference & service health reports (default every `6h`, configurable via `/report_schedule <hours|on|off>` or `#/reports` in the Web UI), tracking USD/DIEM balance deltas since the previous report, 7-day per-key spend, 24h local inference requests/tokens, allocation claims, and anti-abuse guard quotas.
+### 📈 Agent Inference Reporting, Key Quota/Expiry Alerts & 24/7 Keep-Alive
+* **True Wallet Balance & 24h Account-Wide Usage**: Queries `GET /api/v1/billing/balance` for real Venice account wallet USD/DIEM (separating any individual bot-key cap) and deduplicates `GET /api/v1/billing/usage-history` by `requestId` for accurate 24-hour account-wide API calls, tokens, and spend across all auto-grouped projects (`poaswap`, `poa-domains`, `sp2a`, `allegory`, `hermes-music`, etc.).
+* **Key Quota (`>=10%`) & Expiration Notifications**: Automatically notifies via Telegram whenever any key has an expiration date configured (plus `7d`, `24h`, `1h`, and `EXPIRED` reminders) or crosses progressive quota milestones (`10%`, `50%`, `80%`, `100%`, resetting each new `EPOCH` or `MONTH` billing period).
+* **Interactive Self-Improve Q&A**: Tap `🧠 Self-Improve` (`/self_improve` in Telegram or `#/reports` in the Web UI) to tune quota milestones, wallet warning thresholds, and report cadence with one click.
+* **Scheduled Telegram Auto-Reports**: The bot daemon (`@v3n15PE_bot`) automatically delivers recurring agent inference & service health reports (default every `6h`, configurable via `/report_schedule <hours|on|off>` or `#/reports` in the Web UI).
 * **On-Demand Triggers**:
-  - **Telegram**: `/report` (or plain text `"inference report"` / `📈 Inference Report` button)
-  - **CLI**: `python run.py report` (`--send` to push to Telegram, `--json` for structured JSON, `--interval 6`)
+  - **Telegram**: `/report`, `/key_alerts` (`/expiring`), `/self_improve`
+  - **CLI**: `python run.py report [--send] [--json]` and `python run.py key-alerts [--send] [--json]`
+  - **MCP**: `venice_agent_usage_report`, `venice_configure_report_schedule`, `venice_key_quota_expiry_alerts`
   - **MCP**: `venice_agent_usage_report` and `venice_configure_report_schedule`
 * **24/7 Watchdog & Log Rotation**: `ServiceSupervisor` (`python run.py service install`) registers hidden boot auto-start + a 5-minute OS watchdog, rotates `.supervisor.log` and `.child_service.log` at 2 MB, and automatically recycles hung web processes if port `8844` stops responding.
 

@@ -20,6 +20,7 @@ from core.tg_manager import TelegramAgentManager
 from core.deployer import ConfigDeployer
 from core.mesh import FleetMeshManager
 from core.guard import KeyCreationGuard
+from core.key_monitor import KeyQuotaExpiryMonitor
 from core.reporter import AgentInferenceReporter
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -538,6 +539,28 @@ class VeniceMCPServer:
                         }
                     }
                 }
+            },
+            {
+                "name": "venice_key_quota_expiry_alerts",
+                "description": "Inspects all Venice keys, sub-keys, and allocations for >=10% quota consumption milestones (10%, 50%, 80%, 100%) and expiration dates, optionally sending notifications to Telegram.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "send_telegram": {
+                            "type": "boolean",
+                            "description": "If true, dispatches pending or forced key quota/expiry notifications to Telegram."
+                        },
+                        "force_all": {
+                            "type": "boolean",
+                            "description": "When send_telegram is true, re-notify all active >=10% quota & expiring keys even if already notified."
+                        },
+                        "quota_milestones": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "description": "Optional list of quota percentage milestones to save (e.g. [10, 50, 80, 100])."
+                        }
+                    }
+                }
             }
         ]
 
@@ -547,18 +570,26 @@ class VeniceMCPServer:
         if name == "venice_get_balances_and_tier":
             key = args.get("api_key")
             thresholds = self.vault.get_balance_thresholds()
+            ro_admin = (self.vault.get_venice_admin_key() or self.vault.get_venice_admin_key(caller_agent="v3n15PE_bot")) if not key else None
             status_info = client.check_balance_status(
                 key=key,
+                admin_key=ro_admin or None,
                 low_threshold_usd=thresholds.get("low_usd", 1.0),
                 out_threshold_usd=thresholds.get("out_usd", 0.05)
             )
             res = client.get_rate_limits(key=key)
-            if res.get("success"):
+            if status_info.get("success") or res.get("success"):
                 return {
-                    "balances": res.get("balances"),
-                    "apiTier": res.get("apiTier"),
-                    "keyExpiration": res.get("keyExpiration"),
-                    "nextEpochBegins": res.get("nextEpochBegins"),
+                    "balances": {
+                        "USD": status_info.get("usd", 0.0),
+                        "DIEM": status_info.get("diem", 0.0),
+                        "BUNDLED_CREDITS": status_info.get("bundled_credits", 0.0),
+                    },
+                    "balance_source": status_info.get("balance_source", "key_rate_limits"),
+                    "bot_key_remaining_usd": status_info.get("bot_key_remaining_usd"),
+                    "apiTier": res.get("apiTier") if res.get("success") else {"id": status_info.get("api_tier", "paid")},
+                    "keyExpiration": res.get("keyExpiration") if res.get("success") else None,
+                    "nextEpochBegins": status_info.get("next_epoch_begins") or (res.get("nextEpochBegins") if res.get("success") else None),
                     "status": status_info.get("status", "HEALTHY"),
                     "is_low": status_info.get("is_low", False),
                     "is_out": status_info.get("is_out", False),
@@ -939,6 +970,16 @@ class VeniceMCPServer:
                 "success": True,
                 "schedule": updated
             }
+
+        elif name == "venice_key_quota_expiry_alerts":
+            if isinstance(args.get("quota_milestones"), list):
+                self.vault.set_key_alert_settings(quota_milestones=args["quota_milestones"])
+            mon = KeyQuotaExpiryMonitor(vault=self.vault)
+            if args.get("send_telegram"):
+                from telegram.bot import VeniceTelegramBot
+                bot = VeniceTelegramBot(vault=self.vault)
+                return bot.check_and_notify_key_alerts(force_notify_all=bool(args.get("force_all", False)))
+            return mon.evaluate(commit_state=False)
 
         return {"error": f"Unknown tool: {name}"}
 
