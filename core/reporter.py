@@ -649,7 +649,7 @@ class AgentInferenceReporter:
         }
 
     def format_telegram_markdown(self, report: Dict[str, Any], scheduled: bool = False) -> str:
-        """Renders the agent inference report into clean Telegram Markdown."""
+        """Renders the agent inference report into clean, scannable Telegram Markdown."""
         acc = report.get("account", {})
         summ = report.get("summary", {})
         sched = report.get("schedule", {})
@@ -659,16 +659,38 @@ class AgentInferenceReporter:
         top_keys = report.get("top_keys", [])
         k_alerts = report.get("key_alerts", {})
 
-        mode_tag = "⏰ Scheduled Auto-Report" if scheduled else "⚡ Live Agent Report"
+        def _bar(pct: float, width: int = 8) -> str:
+            clamped = max(0.0, min(100.0, float(pct or 0.0)))
+            filled = int(round((clamped / 100.0) * width))
+            return ("▓" * filled) + ("░" * (width - filled))
+
+        def _clean_md(val: Any) -> str:
+            return str(val or "").replace("_", "-").replace("*", "").replace("`", "")
+
+        def _agent_header(name: str, bot_u: Optional[str]) -> str:
+            if not bot_u:
+                return f"`{name}`"
+            if bot_u.lstrip("@").lower() == name.lower():
+                return f"`@{name}`"
+            return f"`{name}` (`{bot_u}`)"
+
+        def _key_agent_suffix(kname: str, ag: str) -> str:
+            if not ag or ag == "shared":
+                return ""
+            if ag.lower().replace("_", "-") in str(kname or "").lower().replace("_", "-"):
+                return ""
+            return f" → `{ag}`"
+
+        mode_tag = "⏰ Scheduled" if scheduled else "⚡ Live"
         usd_delta = acc.get("usd_delta_since_last_report")
         if usd_delta is None:
             delta_str = "Baseline snapshot"
         elif usd_delta < 0:
             delta_str = f"-${abs(usd_delta):.4f} USD spent since last report"
         elif usd_delta > 0:
-            delta_str = f"+${usd_delta:.4f} USD (recharged)"
+            delta_str = f"+${usd_delta:.4f} USD recharged"
         else:
-            delta_str = "$0.0000 change since last report"
+            delta_str = "$0.0000 change"
 
         bal_label = "Wallet Balance" if acc.get("balance_source") == "billing_wallet" else "USD Balance"
         bot_cap = acc.get("bot_key_remaining_usd")
@@ -678,7 +700,7 @@ class AgentInferenceReporter:
         plus_mark = "+" if summ.get("usage_24h_truncated") else ""
 
         lines = [
-            f"📈 *VENICE AGENT INFERENCE REPORT* ({mode_tag})",
+            f"📈 *VENICE AGENT INFERENCE REPORT* · `{mode_tag}`",
             f"📅 `{report.get('timestamp_human', '')}`",
             "",
             "💰 *Balance & Inference Health*",
@@ -699,85 +721,131 @@ class AgentInferenceReporter:
         if acc.get("warning"):
             lines.append(f"⚠️ *{acc.get('warning')}*")
 
-        # Active Quota (>=10%) & Expiration Highlights
+        # Active Quota (>=10%) & Expiration Highlights with visual bars
         q_watch = k_alerts.get("quota_keys") or []
         e_watch = k_alerts.get("expiring_keys") or []
         if q_watch or e_watch:
             lines.append("")
             lines.append(
-                f"🔔 *Quota (≥10%) & Expiration Watch* (`{len(q_watch)}` quota · `{len(e_watch)}` expiring)"
+                f"🔔 *Quota Watch (≥10%) & Expirations* (`{len(q_watch)}` quota · `{len(e_watch)}` exp)"
             )
             for qk in q_watch[:5]:
                 pct = qk["pct_used"]
                 icon = "🔴" if pct >= 95 else ("🟠" if pct >= 80 else ("🟡" if pct >= 50 else "🔵"))
-                safe_n = str(qk.get("name", "")).replace("_", "-").replace("*", "").replace("`", "")
+                safe_n = _clean_md(qk.get("name", ""))
+                ag_sfx = _key_agent_suffix(qk.get("name", ""), qk.get("agent", ""))
                 lines.append(
-                    f"• {icon} *{safe_n}* (`{qk['agent']}`): `{pct:.1f}%` (`${qk['used']:.2f}/${qk['limit']:.2f}` `{qk['limit_period']}`)"
+                    f"{icon} `{_bar(pct)} {pct:>5.1f}%` *{safe_n}*{ag_sfx} — `${qk['used']:.2f}/${qk['limit']:.2f}` (`{qk['limit_period']}`)"
                 )
             for ek in e_watch[:4]:
-                safe_n = str(ek.get("name", "")).replace("_", "-").replace("*", "").replace("`", "")
+                safe_n = _clean_md(ek.get("name", ""))
+                ag_sfx = _key_agent_suffix(ek.get("name", ""), ek.get("agent", ""))
                 lines.append(
-                    f"• {ek['stage_label']}: *{safe_n}* (`{ek['agent']}`) — `{ek['countdown']}`"
+                    f"🗓️ *{safe_n}*{ag_sfx} — expires in `{ek['countdown']}`"
                 )
 
+        # Separate Controller, Active Projects, and Idle $0 Pools
+        controller_ag = None
+        active_agents = []
+        idle_agents = []
+        for ag in agents:
+            c24 = ag.get("calls_24h", ag.get("local_calls_24h", 0))
+            s7d = ag.get("spend_7d_usd", 0.0)
+            if ag.get("agent") == self.PRIMARY_AGENT and s7d <= 0 and c24 <= 0:
+                controller_ag = ag
+            elif s7d > 0 or c24 > 0 or ag.get("allocations_claimed", 0) > 0:
+                active_agents.append(ag)
+            else:
+                idle_agents.append(ag)
+
         lines.append("")
-        lines.append(f"🤖 *Project & Agent Breakdown ({len(agents)})*")
-        if agents:
-            for ag in agents[:10]:
-                name = ag.get("agent", "agent")
-                bot_u = f" (`{ag['bot_username']}`)" if ag.get("bot_username") else ""
+        lines.append(
+            f"🤖 *Active Projects & Agents* (`{len(active_agents)}` active"
+            + (f" · `{len(idle_agents)}` idle)" if idle_agents else ")")
+        )
+        if active_agents:
+            for ag in active_agents[:9]:
+                hdr = _agent_header(ag.get("agent", "agent"), ag.get("bot_username"))
                 tiers = ",".join(ag.get("tiers") or []) or "—"
                 k_cnt = ag.get("active_keys_count", 0)
                 sk_cnt = ag.get("subkeys_count", 0)
+                key_lbl = f"`{k_cnt} {'key' if k_cnt == 1 else 'keys'}`" + (f" + `{sk_cnt} sub`" if sk_cnt else "")
                 s7d = ag.get("spend_7d_usd", 0.0)
                 c24 = ag.get("calls_24h", ag.get("local_calls_24h", 0))
                 tok24 = ag.get("tokens_24h", ag.get("local_tokens_24h", 0))
                 clm = ag.get("allocations_claimed", 0)
                 tot_al = ag.get("allocations_total", 0)
 
-                lines.append(f"• `{name}`{bot_u} `[Tiers: {tiers}]`")
-                detail = f"  Keys: `{k_cnt}`"
-                if sk_cnt:
-                    detail += f" (+`{sk_cnt}` sub)"
-                detail += f" | 7d Spend: `${s7d:.4f}` | 24h: `{c24} req` (`{_format_tokens_compact(tok24)}`)"
-                lines.append(detail)
-
+                lines.append(f"• {hdr} · {key_lbl} `[{tiers}]`")
+                metrics_parts = [f"7d: `${s7d:.2f}`"]
+                if c24 > 0:
+                    metrics_parts.append(f"24h: `{c24} reqs` (`{_format_tokens_compact(tok24)}`)")
                 if tot_al > 0:
-                    lines.append(f"  Allocations Claimed: `{clm}/{tot_al}`")
-                guard = ag.get("guard")
-                if guard:
-                    lines.append(
-                        f"  Guard Quota: `{guard['keys_created_1h']}/{guard['max_keys_1h']} hr` · "
-                        f"`{guard['keys_created_24h']}/{guard['max_keys_24h']} day` (Cap `${guard['max_budget_per_key_usd']:.0f}`)"
-                    )
+                    metrics_parts.append(f"Claims: `{clm}/{tot_al}`")
+                lines.append("   └ " + " · ".join(metrics_parts))
         else:
-            lines.append("• No active agents recorded yet.")
+            lines.append("• No active inference spend recorded in the trailing 7 days.")
+
+        if controller_ag:
+            c_hdr = _agent_header(controller_ag.get("agent", self.PRIMARY_AGENT), controller_ag.get("bot_username"))
+            c_parts = []
+            guard = controller_ag.get("guard")
+            if guard:
+                c_parts.append(
+                    f"Guard `{guard['keys_created_1h']}/{guard['max_keys_1h']} hr` · `{guard['keys_created_24h']}/{guard['max_keys_24h']} day` (`${guard['max_budget_per_key_usd']:.0f}` cap)"
+                )
+            if controller_ag.get("allocations_total", 0) > 0:
+                c_parts.append(f"Claims `{controller_ag['allocations_claimed']}/{controller_ag['allocations_total']}`")
+            lines.append(f"• 🛡️ *Controller* {c_hdr}")
+            if c_parts:
+                lines.append("   └ " + " · ".join(c_parts))
+
+        if idle_agents:
+            idle_preview = []
+            for ia in idle_agents[:5]:
+                tot_k = ia.get("active_keys_count", 0) + ia.get("subkeys_count", 0)
+                idle_preview.append(f"`{ia['agent']} ({tot_k})`")
+            extra_cnt = len(idle_agents) - len(idle_preview)
+            extra_str = f", `+{extra_cnt} more`" if extra_cnt > 0 else ""
+            lines.append(f"• 💤 _Idle ($0 spend):_ {', '.join(idle_preview)}{extra_str}")
 
         active_top = [k for k in top_keys if k.get("spend_7d_usd", 0) > 0 or k.get("spend_period_usd", 0) > 0]
         if active_top:
             lines.append("")
             lines.append("🔑 *Top Consuming Keys (7d)*")
             for tk in active_top[:5]:
-                lim_str = f" (Period: `${tk['spend_period_usd']:.2f}/${tk['limit_usd']:.2f}`)" if tk.get("limit_usd") else ""
-                safe_kname = str(tk.get("name", "")).replace("_", "-").replace("*", "").replace("`", "")
+                safe_kname = _clean_md(tk.get("name", ""))
+                ag_sfx = _key_agent_suffix(tk.get("name", ""), tk.get("agent", ""))
+                if tk.get("limit_usd"):
+                    pct_k = tk.get("pct_quota_used", 0.0)
+                    cap_str = (
+                        f" · Cap: `${tk['spend_period_usd']:.2f}/${tk['limit_usd']:.2f}` "
+                        f"`{tk.get('limit_period', 'MONTH')}` (`{pct_k:.0f}%`)"
+                    )
+                else:
+                    cap_str = ""
                 lines.append(
-                    f"• `{tk['masked']}` *{safe_kname}* (`{tk['agent']}`): `${tk['spend_7d_usd']:.4f}`{lim_str}"
+                    f"• `{tk['masked']}` *{safe_kname}*{ag_sfx} — 7d: `${tk['spend_7d_usd']:.2f}`{cap_str}"
                 )
 
         if svc:
             port_ok = "ONLINE ✅" if (svc.get("port_listening") or svc.get("service_active")) else "CHECK ⚠️"
             sup_ok = "ACTIVE ✅" if svc.get("supervisor_running") else ("AUTOSTART ✅" if svc.get("autostart_installed") else "DIRECT ⚪")
             tun_url = tun.get("active_url") or self.vault.get_cloudflare_config().get("domain", "venice.vmu.cash")
-            sched_str = (
-                f"Every `{sched.get('interval_hours')}h` (next in `{sched.get('next_report_in_human')}`)"
-                if sched.get("enabled")
-                else "`PAUSED ⏸️`"
-            )
+            iv_hrs = float(sched.get("interval_hours") or 6.0)
+            iv_lbl = f"{iv_hrs:g}h"
+            next_sec = sched.get("next_report_in_seconds")
+            if sched.get("enabled"):
+                # Avoid displaying 'next in 0s' when rendering a report right as it is dispatched
+                effective_next = _format_uptime(next_sec if (next_sec and next_sec > 0) else iv_hrs * 3600.0)
+                sched_str = f"Every `{iv_lbl}` (next in `{effective_next}`)"
+            else:
+                sched_str = "`PAUSED ⏸️`"
             lines.extend([
                 "",
                 "🛡️ *Online & Keep-Alive Status*",
-                f"• *Port {svc.get('port', 8844)}*: `{port_ok}` | *Watchdog*: `{sup_ok}`",
-                f"• *Uptime*: `{svc.get('uptime_human', '0s')}` | *Auto-Restarts*: `{svc.get('restarts_count', 0)}`",
+                f"• *Port {svc.get('port', 8844)}*: `{port_ok}` · *Watchdog*: `{sup_ok}`",
+                f"• *Uptime*: `{svc.get('uptime_human', '0s')}` · *Auto-Restarts*: `{svc.get('restarts_count', 0)}`",
                 f"• *Endpoint*: `{tun_url}`",
                 f"• *Report Cadence*: {sched_str}",
             ])
@@ -822,36 +890,48 @@ class AgentInferenceReporter:
         if q_watch or e_watch:
             lines.append("  KEY QUOTA (>=10%) & EXPIRATION WATCH:")
             for qk in q_watch[:8]:
+                ag_sfx = "" if qk["agent"].lower() in qk["name"].lower() else f" [{qk['agent']}]"
                 lines.append(
-                    f"    • [QUOTA {qk['pct_used']:>5.1f}%] {qk['name']} ({qk['agent']}): "
-                    f"${qk['used']:.4f} / ${qk['limit']:.2f} {qk['currency']} ({qk['limit_period']})"
+                    f"    • [QUOTA {qk['pct_used']:>5.1f}%] {qk['name']}{ag_sfx}: "
+                    f"${qk['used']:.2f} / ${qk['limit']:.2f} {qk['currency']} ({qk['limit_period']})"
                 )
             for ek in e_watch[:5]:
+                ag_sfx = "" if ek["agent"].lower() in ek["name"].lower() else f" [{ek['agent']}]"
                 lines.append(
-                    f"    • [EXPIRING]     {ek['name']} ({ek['agent']}): {ek['countdown']} ({ek['expires_at']})"
+                    f"    • [EXPIRING]     {ek['name']}{ag_sfx}: {ek['countdown']} ({ek['expires_at']})"
                 )
             lines.append("-" * 66)
 
-        lines.append("  PROJECT & AGENT BREAKDOWN:")
-        for ag in report.get("agents", [])[:15]:
-            bot_u = f" ({ag['bot_username']})" if ag.get("bot_username") else ""
+        agents = report.get("agents", [])
+        active_cli = [a for a in agents if a.get("spend_7d_usd", 0) > 0 or a.get("calls_24h", 0) > 0 or a.get("agent") == self.PRIMARY_AGENT]
+        idle_cli = [a for a in agents if a not in active_cli]
+        lines.append(f"  ACTIVE PROJECTS & AGENTS ({len(active_cli)} active, {len(idle_cli)} idle):")
+        for ag in active_cli[:12]:
+            bot_u = ag.get("bot_username")
+            hdr = f"@{ag['agent']}" if (bot_u and bot_u.lstrip("@").lower() == ag["agent"].lower()) else (
+                f"{ag['agent']} ({bot_u})" if bot_u else ag["agent"]
+            )
             c24 = ag.get("calls_24h", ag.get("local_calls_24h", 0))
             tok24 = ag.get("tokens_24h", ag.get("local_tokens_24h", 0))
             lines.append(
-                f"    • {ag['agent']}{bot_u}: {ag['active_keys_count']} keys, "
-                f"7d=${ag['spend_7d_usd']:.4f}, 24h={c24} reqs ({tok24:,} tok)"
+                f"    • {hdr}: {ag['active_keys_count']} keys | 7d=${ag['spend_7d_usd']:.2f} | 24h={c24} reqs ({tok24:,} tok)"
             )
             if ag.get("guard"):
                 g = ag["guard"]
                 lines.append(
-                    f"      Guard Quota: {g['keys_created_1h']}/{g['max_keys_1h']} hr, {g['keys_created_24h']}/{g['max_keys_24h']} 24h"
+                    f"      └ Guard Quota: {g['keys_created_1h']}/{g['max_keys_1h']} hr, {g['keys_created_24h']}/{g['max_keys_24h']} 24h"
                 )
+        if idle_cli:
+            idle_summary = ", ".join(f"{ia['agent']} ({ia.get('active_keys_count', 0)})" for ia in idle_cli[:6])
+            more_s = f", +{len(idle_cli) - 6} more" if len(idle_cli) > 6 else ""
+            lines.append(f"    • Idle ($0 spend): {idle_summary}{more_s}")
         if svc:
+            iv_hrs = float(sched.get("interval_hours") or 6.0)
             lines.extend([
                 "-" * 66,
                 f"  Keep-Alive:       Port {svc.get('port', 8844)}={'LISTENING' if svc.get('port_listening') else 'CLOSED'} | "
                 f"Supervisor={'RUNNING' if svc.get('supervisor_running') else 'STANDBY'} | Uptime={svc.get('uptime_human', '0s')}",
-                f"  Auto-Report:      {'ENABLED' if sched.get('enabled') else 'PAUSED'} (every {sched.get('interval_hours')}h)",
+                f"  Auto-Report:      {'ENABLED' if sched.get('enabled') else 'PAUSED'} (every {iv_hrs:g}h)",
             ])
         lines.append("=" * 66)
         return "\n".join(lines)
