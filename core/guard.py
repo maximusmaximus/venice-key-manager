@@ -232,6 +232,60 @@ class KeyCreationGuard:
         self.vault.record_key_creation(caller_norm, entry)
         logger.info(f"Recorded key creation {key_id} by '{caller_agent}' (${budget_usd:.2f}, tier {tier})")
 
+    def validate_key_update(
+        self,
+        caller_agent: str,
+        key_type: str = "INFERENCE",
+        budget_usd: Optional[float] = None,
+        is_owner_chat: bool = False,
+    ) -> GuardResult:
+        """
+        Validates an in-place key limit/period/expiration update against anti-abuse policies:
+        - Strictly prohibits modifying ADMIN keys via agent workflows.
+        - Enforces budget bounds ($0.05 min, $15.00 max for autonomous agents, $100.00 max for owner chat).
+        """
+        clean_ktype = str(key_type or "INFERENCE").strip().upper()
+        if clean_ktype not in self.ALLOWED_KEY_TYPES:
+            return GuardResult(
+                allowed=False,
+                reason=(
+                    f"Anti-Abuse Safeguard: Modifying '{clean_ktype}' keys via agent tooling is forbidden. "
+                    "Only INFERENCE keys may be adjusted."
+                ),
+            )
+
+        max_cap = 100.0 if is_owner_chat else self.MAX_BUDGET_PER_KEY
+        reject_cap = 250.0 if is_owner_chat else self.REJECT_BUDGET_THRESHOLD
+        warning_msg = None
+        sanitized_budget = self.DEFAULT_BUDGET
+
+        if budget_usd is not None:
+            b_val = float(budget_usd)
+            if b_val < 0:
+                return GuardResult(allowed=False, reason="Budget limit cannot be negative.")
+            if 0 < b_val < self.MIN_BUDGET:
+                return GuardResult(
+                    allowed=False,
+                    reason=f"Budget must be at least ${self.MIN_BUDGET:.2f} USD.",
+                )
+            if b_val > reject_cap:
+                return GuardResult(
+                    allowed=False,
+                    reason=f"Anti-Abuse Safeguard: Requested limit (${b_val:.2f} USD) exceeds maximum allowed (${max_cap:.2f} USD).",
+                )
+            if b_val > max_cap:
+                sanitized_budget = max_cap
+                warning_msg = f"Requested limit (${b_val:.2f} USD) capped to ${max_cap:.2f} USD."
+            else:
+                sanitized_budget = round(b_val, 2)
+
+        return GuardResult(
+            allowed=True,
+            sanitized_budget=sanitized_budget,
+            sanitized_key_type="INFERENCE",
+            warning=warning_msg,
+        )
+
     def get_abuse_metrics(self, caller_agent: str) -> Dict[str, Any]:
         """Returns rate limiting and usage metrics for an agent."""
         caller_norm = self.normalize_agent_name(caller_agent)

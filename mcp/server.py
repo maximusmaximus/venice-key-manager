@@ -561,6 +561,41 @@ class VeniceMCPServer:
                         }
                     }
                 }
+            },
+            {
+                "name": "venice_update_key_limits",
+                "description": "Updates an existing Inference key's spend limit, reset period (EPOCH daily or MONTH monthly), or expiration in-place via PATCH /api_keys without changing its secret key.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "key_id_or_name": {
+                            "type": "string",
+                            "description": "Key ID, 8-char prefix, agent slug, or key description (e.g. 'sprayland')."
+                        },
+                        "limit_usd": {
+                            "type": "number",
+                            "description": "New spend limit in USD (e.g. 4.0)."
+                        },
+                        "limit_period": {
+                            "type": "string",
+                            "enum": ["EPOCH", "DAY", "MONTH"],
+                            "description": "Reset period: EPOCH/DAY (daily 00:00 UTC) or MONTH."
+                        },
+                        "delta_usd": {
+                            "type": "number",
+                            "description": "Optional additive bump in USD (e.g. +1.0)."
+                        },
+                        "expires_days": {
+                            "type": "integer",
+                            "description": "Optional expiration window in days (0 clears expiration)."
+                        },
+                        "caller_agent": {
+                            "type": "string",
+                            "description": "Caller agent identity for scoped admin authorization (e.g. 'v3n15PE_bot')."
+                        }
+                    },
+                    "required": ["key_id_or_name"]
+                }
             }
         ]
 
@@ -980,6 +1015,26 @@ class VeniceMCPServer:
                 bot = VeniceTelegramBot(vault=self.vault)
                 return bot.check_and_notify_key_alerts(force_notify_all=bool(args.get("force_all", False)))
             return mon.evaluate(commit_state=False)
+
+        elif name == "venice_update_key_limits":
+            caller = args.get("caller_agent")
+            admin_key = self.vault.get_venice_admin_key(caller_agent=caller)
+            if not admin_key:
+                return {
+                    "success": False,
+                    "requires_admin": True,
+                    "error": "Unauthorized or missing scoped Venice Admin Key for caller_agent.",
+                }
+            from telegram.bot import VeniceTelegramBot
+            bot = VeniceTelegramBot(vault=self.vault)
+            return bot.adjust_agent_key(
+                key_id_or_query=str(args.get("key_id_or_name") or ""),
+                limit_usd=float(args["limit_usd"]) if args.get("limit_usd") is not None else None,
+                limit_period=args.get("limit_period"),
+                delta_usd=float(args["delta_usd"]) if args.get("delta_usd") is not None else None,
+                expires_days=int(args["expires_days"]) if args.get("expires_days") is not None else None,
+                is_owner_chat=False,
+            )
 
         return {"error": f"Unknown tool: {name}"}
 

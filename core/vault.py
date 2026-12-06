@@ -1571,6 +1571,151 @@ class KeyVault:
         self.data["key_alert_settings"] = settings
         self._save(force=True, create_snapshot=False)
 
+    # --- In-Place Key Metadata Sync & Conversational Session Memory ---
+
+    def sync_updated_key_limits(
+        self,
+        key_id: str,
+        limit_usd: Optional[float] = None,
+        limit_period: Optional[str] = None,
+        description: Optional[str] = None,
+        expires_at: Any = None,
+        update_expires: bool = False,
+        target_agent: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Synchronizes updated consumption limits, period, description, and expiration
+        across vault keys, sub-keys, and matching agent allocations.
+        """
+        kid = str(key_id or "").strip()
+        updated_vault = False
+        updated_subkey = False
+        updated_alloc = False
+
+        # 1. Venice keys in vault
+        for k in self.data.setdefault("venice", {}).setdefault("keys", []):
+            if str(k.get("id") or "") == kid:
+                if limit_usd is not None:
+                    k.setdefault("consumptionLimits", {})["usd"] = float(limit_usd) if float(limit_usd) > 0 else None
+                if limit_period:
+                    k["limitPeriod"] = str(limit_period).upper()
+                if description:
+                    k["description"] = description
+                if update_expires:
+                    k["expiresAt"] = expires_at
+                updated_vault = True
+
+        # 2. Sub-keys
+        for sk in self.data.setdefault("subkeys", []):
+            if str(sk.get("id") or sk.get("subkey_id") or "") == kid:
+                if limit_usd is not None and float(limit_usd) > 0:
+                    sk["budget_usd"] = round(float(limit_usd), 2)
+                if limit_period:
+                    sk["limit_period"] = "DAY" if str(limit_period).upper() in ("EPOCH", "DAY", "DAILY") else "MONTH"
+                    sk["period"] = sk["limit_period"]
+                if description:
+                    sk["label"] = description
+                    sk["name"] = description
+                if update_expires:
+                    sk["expires_at"] = expires_at
+                updated_subkey = True
+
+        # 3. Matching Allocation metadata (by key_id or target_agent if single active allocation)
+        allocs = self.data.setdefault("allocations", [])
+        clean_ag = str(target_agent or "").strip().lower()
+        for al in allocs:
+            al_match = (str(al.get("id") or al.get("allocation_id") or "") == kid) or (
+                str(al.get("venice_key_id") or "") == kid
+            )
+            if not al_match and clean_ag and str(al.get("target_agent") or "").strip().lower() == clean_ag:
+                al_match = True
+            if al_match:
+                if limit_usd is not None and float(limit_usd) > 0:
+                    al["budget_usd"] = round(float(limit_usd), 2)
+                if limit_period:
+                    al["limit_period"] = "DAY" if str(limit_period).upper() in ("EPOCH", "DAY", "DAILY") else "MONTH"
+                if description:
+                    al["label"] = description
+                updated_alloc = True
+
+        if updated_vault or updated_subkey or updated_alloc:
+            self._save(force=True, create_snapshot=False)
+
+        return {
+            "updated_vault_key": updated_vault,
+            "updated_subkey": updated_subkey,
+            "updated_allocation": updated_alloc,
+        }
+
+    def get_chat_session(self, chat_id: str) -> Dict[str, Any]:
+        """Retrieves rolling conversational context & active key reference for a Telegram chat."""
+        cid = str(chat_id or "default").strip()
+        sessions = self.data.get("chat_sessions", {})
+        raw = sessions.get(cid) if isinstance(sessions, dict) else None
+        base = {
+            "chat_id": cid,
+            "last_key_id": None,
+            "last_key_name": None,
+            "last_target_agent": None,
+            "last_intent": None,
+            "pending_budget_usd": None,
+            "pending_period": None,
+            "updated_at": None,
+            "turns": [],
+        }
+        if isinstance(raw, dict):
+            base.update(raw)
+        return base
+
+    def update_chat_session(
+        self,
+        chat_id: str,
+        last_key_id: Optional[str] = None,
+        last_key_name: Optional[str] = None,
+        last_target_agent: Optional[str] = None,
+        last_intent: Optional[str] = None,
+        pending_budget_usd: Any = None,
+        pending_period: Optional[str] = None,
+        clear_pending: bool = False,
+    ) -> Dict[str, Any]:
+        """Updates active key/agent context for seamless follow-up turns ('update it to $4/day')."""
+        cid = str(chat_id or "default").strip()
+        cur = self.get_chat_session(cid)
+        if last_key_id is not None:
+            cur["last_key_id"] = str(last_key_id)
+        if last_key_name is not None:
+            cur["last_key_name"] = str(last_key_name)
+        if last_target_agent is not None:
+            cur["last_target_agent"] = str(last_target_agent)
+        if last_intent is not None:
+            cur["last_intent"] = str(last_intent)
+        if clear_pending:
+            cur["pending_budget_usd"] = None
+            cur["pending_period"] = None
+        else:
+            if pending_budget_usd is not None:
+                cur["pending_budget_usd"] = float(pending_budget_usd)
+            if pending_period is not None:
+                cur["pending_period"] = str(pending_period).upper()
+        cur["updated_at"] = datetime.utcnow().isoformat() + "Z"
+        self.data.setdefault("chat_sessions", {})[cid] = cur
+        self._save(force=True, create_snapshot=False)
+        return cur
+
+    def append_chat_turn(self, chat_id: str, role: str, text: str) -> None:
+        """Appends a concise conversation turn (bounded to last 8 turns) for multi-turn awareness."""
+        cid = str(chat_id or "default").strip()
+        cur = self.get_chat_session(cid)
+        turns = list(cur.get("turns") or [])
+        turns.append({
+            "role": "assistant" if role == "assistant" else "user",
+            "content": str(text or "")[:500],
+            "ts": datetime.utcnow().isoformat() + "Z",
+        })
+        cur["turns"] = turns[-8:]
+        self.data.setdefault("chat_sessions", {})[cid] = cur
+        self._save(force=False, create_snapshot=False)
+
 
 def _parse_iso(iso_str: Optional[str]) -> Optional[datetime]:
     if not iso_str:
