@@ -3,6 +3,7 @@ Interactive Telegram Bot Controller for Venice.ai & Telegram Agent Key Managemen
 Uses Telegram Bot API with long-polling and interactive Inline Keyboards.
 """
 
+from datetime import datetime, timedelta, timezone
 import sys
 import time
 import json
@@ -244,10 +245,26 @@ class VeniceTelegramBot:
             return preview
 
         msg_txt = self.key_monitor.format_telegram_alert(pending)
+        top_alert = pending[0]
+        top_kid = str(top_alert.get("id") or "")
+        top_sid = top_kid[:8] if top_kid else ""
+        top_name = str(top_alert.get("name") or top_alert.get("agent") or "Key")[:18]
+
+        # Remember the alerted key in session context so natural follow-ups ("update it to $4/day") resolve immediately
+        if top_kid:
+            self.vault.update_chat_session(
+                self.authorized_chat_id,
+                last_key_id=top_kid,
+                last_key_name=str(top_alert.get("name") or ""),
+                last_target_agent=str(top_alert.get("agent") or ""),
+                last_intent="key_alert",
+            )
+
+        kb = self.key_alerts_keyboard(focus_short_id=top_sid, focus_label=top_name)
         res = self.send_message(
             self.authorized_chat_id,
             msg_txt,
-            reply_markup=self.key_alerts_keyboard(),
+            reply_markup=kb,
         )
         if res.get("ok"):
             # Commit deduplication state only after Telegram delivery succeeds
@@ -326,26 +343,162 @@ class VeniceTelegramBot:
 
     # --- Menus & Keyboards ---
 
-    def key_alerts_keyboard(self) -> Dict[str, Any]:
+    def key_alerts_keyboard(self, focus_short_id: str = "", focus_label: str = "") -> Dict[str, Any]:
         cfg = self.vault.get_key_alert_settings()
         enabled = cfg.get("enabled", True)
         toggle_lbl = "⏸️ Pause Key Alerts" if enabled else "▶️ Enable Key Alerts"
+        rows: List[List[Dict[str, str]]] = []
+        if focus_short_id:
+            clean_lbl = focus_label or "Key"
+            rows.append([
+                {"text": f"➕ +$1 ({clean_lbl})", "callback_data": f"kadj_b_{focus_short_id}_1"},
+                {"text": f"✏️ Adjust {clean_lbl}", "callback_data": f"kadj_pick_{focus_short_id}"},
+            ])
+        rows.extend([
+            [
+                {"text": "✏️ Adjust Any Key", "callback_data": "kadj_menu"},
+                {"text": "🔄 Refresh Watch", "callback_data": "menu_key_alerts"},
+            ],
+            [
+                {"text": toggle_lbl, "callback_data": "key_alerts_toggle"},
+                {"text": "🧠 Self-Improve", "callback_data": "menu_self_improve"}
+            ],
+            [
+                {"text": "📈 Full Inference Report", "callback_data": "menu_report"},
+                {"text": "« Main Dashboard", "callback_data": "menu_main"}
+            ]
+        ])
+        return {"inline_keyboard": rows}
+
+    def key_adjust_keyboard(self, key_entry: Dict[str, Any]) -> Dict[str, Any]:
+        """Builds contextual 1-tap cap, period, and expiration buttons for a specific key."""
+        sid = str(key_entry.get("short_id") or str(key_entry.get("id") or "")[:8])
+        cur_lim = key_entry.get("limit_usd")
+        cur_per = str(key_entry.get("limit_period") or "MONTH").upper()
+        is_daily = cur_per in ("EPOCH", "DAY", "DAILY")
+
+        def _preset_btn(amt: int, per_code: str, lbl: str) -> Dict[str, str]:
+            active = (
+                cur_lim is not None
+                and abs(float(cur_lim) - float(amt)) < 0.01
+                and ((per_code == "E" and is_daily) or (per_code == "M" and not is_daily))
+            )
+            mark = " ✅" if active else ""
+            return {"text": f"💵 ${amt}/{lbl}{mark}", "callback_data": f"kadj_s_{sid}_{amt}_{per_code}"}
+
+        period_toggle = (
+            {"text": "📅 Switch to Monthly", "callback_data": f"kadj_p_{sid}_M"}
+            if is_daily
+            else {"text": "⚡ Switch to Daily", "callback_data": f"kadj_p_{sid}_E"}
+        )
+
         return {
             "inline_keyboard": [
                 [
-                    {"text": "🔄 Refresh Watch", "callback_data": "menu_key_alerts"},
-                    {"text": toggle_lbl, "callback_data": "key_alerts_toggle"}
+                    _preset_btn(2, "E", "day"),
+                    _preset_btn(4, "E", "day"),
+                    _preset_btn(6, "E", "day"),
+                    _preset_btn(10, "E", "day"),
                 ],
                 [
-                    {"text": "📣 Send Alert Snapshot", "callback_data": "key_alerts_push_now"},
-                    {"text": "🧠 Self-Improve", "callback_data": "menu_self_improve"}
+                    {"text": "➕ +$1 Cap", "callback_data": f"kadj_b_{sid}_1"},
+                    {"text": "➕ +$5 Cap", "callback_data": f"kadj_b_{sid}_5"},
+                    period_toggle,
                 ],
                 [
-                    {"text": "📈 Full Inference Report", "callback_data": "menu_report"},
-                    {"text": "« Main Dashboard", "callback_data": "menu_main"}
-                ]
+                    {"text": "⏳ Exp 7d", "callback_data": f"kadj_x_{sid}_7"},
+                    {"text": "⏳ Exp 30d", "callback_data": f"kadj_x_{sid}_30"},
+                    {"text": "♾️ No Expiry", "callback_data": f"kadj_x_{sid}_0"},
+                ],
+                [
+                    {"text": "🔑 Pick Another Key", "callback_data": "kadj_menu"},
+                    {"text": "« Main Dashboard", "callback_data": "menu_main"},
+                ],
             ]
         }
+
+    def key_picker_keyboard(
+        self,
+        keys: List[Dict[str, Any]],
+        pending_budget: Optional[float] = None,
+        pending_period: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Builds a 1-tap key selector (optionally pre-loaded with a target budget/period)."""
+        rows: List[List[Dict[str, str]]] = []
+        per_code = "E" if str(pending_period or "").upper() in ("EPOCH", "DAY", "DAILY") else "M"
+        per_lbl = "day" if per_code == "E" else "mo"
+
+        for k in keys[:8]:
+            sid = k["short_id"]
+            cur_cap = f"${k['limit_usd']:g}" if k.get("limit_usd") else "No cap"
+            cur_p = "d" if str(k.get("limit_period") or "").upper() in ("EPOCH", "DAY") else "mo"
+            short_name = str(k.get("name") or k.get("agent") or sid)[:22]
+            if pending_budget is not None and pending_budget > 0:
+                amt_str = f"{pending_budget:g}"
+                rows.append([{
+                    "text": f"✅ {short_name} ({cur_cap}/{cur_p} → ${amt_str}/{per_lbl})",
+                    "callback_data": f"kadj_s_{sid}_{amt_str}_{per_code}",
+                }])
+            else:
+                rows.append([{
+                    "text": f"✏️ {short_name} ({cur_cap}/{cur_p} · used ${k.get('used_usd', 0):.2f})",
+                    "callback_data": f"kadj_pick_{sid}",
+                }])
+
+        if pending_budget is not None and pending_budget > 0:
+            rows.append([{"text": "➕ Issue Brand-New Key Instead", "callback_data": "wiz_key_agent"}])
+        rows.append([{"text": "« Back to Main Dashboard", "callback_data": "menu_main"}])
+        return {"inline_keyboard": rows}
+
+    def contextual_chat_keyboard(self, chat_id: str) -> Dict[str, Any]:
+        """Compact, context-aware action buttons for conversational replies."""
+        sess = self.vault.get_chat_session(chat_id)
+        rows: List[List[Dict[str, str]]] = []
+        if sess.get("last_key_id"):
+            sid = str(sess["last_key_id"])[:8]
+            k_lbl = str(sess.get("last_target_agent") or sess.get("last_key_name") or "Last Key")[:18]
+            rows.append([
+                {"text": f"✏️ Adjust {k_lbl}", "callback_data": f"kadj_pick_{sid}"},
+                {"text": f"➕ +$1 ({k_lbl})", "callback_data": f"kadj_b_{sid}_1"},
+            ])
+        rows.extend([
+            [
+                {"text": "✏️ Adjust Key Limits", "callback_data": "kadj_menu"},
+                {"text": "➕ Provision Key", "callback_data": "wiz_key_agent"},
+            ],
+            [
+                {"text": "📈 Inference Report", "callback_data": "menu_report"},
+                {"text": "💰 Wallet Balance", "callback_data": "menu_balance"},
+            ],
+            [
+                {"text": "🎛️ Open Full Dashboard", "callback_data": "menu_main"},
+            ],
+        ])
+        return {"inline_keyboard": rows}
+
+    def render_key_adjust_card(self, key_entry: Dict[str, Any], notice: str = "") -> str:
+        """Formats a clean status + interactive adjustment card for a single key."""
+        safe_name = str(key_entry.get("name") or "Venice Key").replace("`", "'").replace("*", "").replace("_", "-")
+        lim = key_entry.get("limit_usd")
+        used = float(key_entry.get("used_usd") or 0.0)
+        per = str(key_entry.get("limit_period") or "MONTH").upper()
+        per_human = "Daily (EPOCH)" if per in ("EPOCH", "DAY", "DAILY") else "Monthly (MONTH)"
+        cap_str = f"${float(lim):.2f} USD / {per_human}" if lim else "Unlimited"
+        pct_str = f" (`{(used / float(lim) * 100):.1f}%` used)" if (lim and float(lim) > 0) else ""
+        exp_str = str(key_entry.get("expires_at") or "No expiration")
+        banner = f"✅ *{notice}*\n\n" if notice else ""
+        return (
+            f"🎛️ *KEY LIMIT & QUOTA CONTROLLER*\n\n"
+            f"{banner}"
+            f"• *Key*: *{safe_name}* (`{key_entry.get('masked', '')}`)\n"
+            f"• *Project / Agent*: `{key_entry.get('agent', 'shared')}`\n"
+            f"• *Spend Limit*: `{cap_str}`\n"
+            f"• *Current Period Spend*: `${used:.4f} USD`{pct_str}\n"
+            f"• *7-Day Spend*: `${float(key_entry.get('used_7d_usd') or 0.0):.4f} USD`\n"
+            f"• *Expiration*: `{exp_str}`\n"
+            f"• *Secret Key*: `Unchanged in-place (zero downtime) 🔒`\n\n"
+            f"Tap a preset below or reply in plain English (e.g. `update it to $4/day`):"
+        )
 
     def self_improve_keyboard(self) -> Dict[str, Any]:
         return {
@@ -680,7 +833,7 @@ class VeniceTelegramBot:
 
         elif data == "menu_keys":
             self.answer_callback(cb_id)
-            admin_key = self.vault.get_venice_admin_key()
+            admin_key = self.vault.get_venice_admin_key() or self.vault.get_venice_admin_key(caller_agent=self.bot_agent_name)
             vault_keys = self.vault.get_venice_keys()
             remote_keys = []
             if admin_key:
@@ -699,12 +852,12 @@ class VeniceTelegramBot:
             if all_keys:
                 txt = f"🔑 *Managed Venice Keys ({len(all_keys)})*:\n\n"
                 for k in all_keys[:8]:
-                    desc = k.get("description", "Venice Key")
+                    desc = str(k.get("description", "Venice Key")).replace("`", "'").replace("*", "").replace("_", "-")
                     k_type = k.get("apiKeyType", "INFERENCE")
-                    k_tier = (k.get("maxModelTier") or "xl").upper()
-                    limit = k.get("consumptionLimits", {}).get("usd")
-                    lim_str = f"${limit}" if limit else "Uncapped"
-                    txt += f"• *{desc}* `[{k_type}]` `[TIER: {k_tier}]`\n  ID: `{k.get('id')}` | Cap: `{lim_str}`\n"
+                    limit = (k.get("consumptionLimits") or {}).get("usd")
+                    per = k.get("limitPeriod", "MONTH")
+                    lim_str = f"${limit}/{per}" if limit else "Uncapped"
+                    txt += f"• *{desc}* `[{k_type}]` — Cap: `{lim_str}`\n  ID: `{str(k.get('id', ''))[:8]}...`\n"
             else:
                 txt = (
                     "🔑 *Venice.ai Keys*\n\n"
@@ -713,11 +866,154 @@ class VeniceTelegramBot:
 
             kb = {
                 "inline_keyboard": [
-                    [{"text": "➕ Provision Key (XS-XL)", "callback_data": "wiz_key_agent"}],
+                    [
+                        {"text": "✏️ Adjust Key Limits", "callback_data": "kadj_menu"},
+                        {"text": "➕ Provision Key (XS-XL)", "callback_data": "wiz_key_agent"},
+                    ],
                     [{"text": "« Back to Main Dashboard", "callback_data": "menu_main"}]
                 ]
             }
             self.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+
+        elif data == "kadj_menu":
+            self.answer_callback(cb_id)
+            keys = self._list_adjustable_keys()
+            sess = self.vault.get_chat_session(chat_id)
+            if not keys:
+                self.edit_message(
+                    chat_id,
+                    msg_id,
+                    "🔑 *No adjustable Inference keys found.*\nUse `make a key for <agent>` or tap *Provision Key* first.",
+                    reply_markup=self.back_to_main_keyboard(),
+                )
+                return
+            txt = (
+                "🎛️ *SELECT A KEY TO ADJUST IN-PLACE*\n\n"
+                "Tap any active key below to adjust its daily (`EPOCH`) or monthly (`MONTH`) spend cap or expiration without changing its secret key:"
+            )
+            self.edit_message(
+                chat_id,
+                msg_id,
+                txt,
+                reply_markup=self.key_picker_keyboard(keys),
+            )
+
+        elif data.startswith("kadj_pick_"):
+            sid = data[len("kadj_pick_"):]
+            self.answer_callback(cb_id)
+            target = self._resolve_key_from_query(sid)
+            if not target:
+                self.edit_message(chat_id, msg_id, f"❌ Key `{sid}` not found.", reply_markup=self.back_to_main_keyboard())
+                return
+            self.vault.update_chat_session(
+                chat_id,
+                last_key_id=target["id"],
+                last_key_name=target["name"],
+                last_target_agent=target["agent"],
+                last_intent="adjust_key",
+                clear_pending=True,
+            )
+            self.edit_message(
+                chat_id,
+                msg_id,
+                self.render_key_adjust_card(target),
+                reply_markup=self.key_adjust_keyboard(target),
+            )
+
+        elif data.startswith("kadj_s_"):
+            # kadj_s_<sid>_<amt>_<E|M>
+            rest = data[len("kadj_s_"):]
+            parts = rest.rsplit("_", 2)
+            if len(parts) == 3:
+                sid, amt_str, per_code = parts
+                amt = float(amt_str)
+                period = "EPOCH" if per_code == "E" else "MONTH"
+                res = self.adjust_agent_key(sid, limit_usd=amt, limit_period=period, is_owner_chat=True)
+                if res.get("success"):
+                    updated = res["key_entry"]
+                    self.vault.update_chat_session(
+                        chat_id,
+                        last_key_id=updated["id"],
+                        last_key_name=updated["name"],
+                        last_target_agent=updated["agent"],
+                        last_intent="adjust_key",
+                        clear_pending=True,
+                    )
+                    per_h = "day" if period == "EPOCH" else "month"
+                    notice = f"Updated {updated['name']} to ${updated['limit_usd']:.2f}/{per_h}"
+                    self.answer_callback(cb_id, notice[:180])
+                    self.edit_message(
+                        chat_id,
+                        msg_id,
+                        self.render_key_adjust_card(updated, notice=notice),
+                        reply_markup=self.key_adjust_keyboard(updated),
+                    )
+                else:
+                    self.answer_callback(cb_id, f"Failed: {res.get('error', 'error')[:120]}", show_alert=True)
+
+        elif data.startswith("kadj_b_"):
+            # kadj_b_<sid>_<delta>
+            rest = data[len("kadj_b_"):]
+            sid, delta_str = rest.rsplit("_", 1)
+            delta = float(delta_str)
+            res = self.adjust_agent_key(sid, delta_usd=delta, is_owner_chat=True)
+            if res.get("success"):
+                updated = res["key_entry"]
+                self.vault.update_chat_session(
+                    chat_id,
+                    last_key_id=updated["id"],
+                    last_key_name=updated["name"],
+                    last_target_agent=updated["agent"],
+                    last_intent="adjust_key",
+                )
+                notice = f"Bumped {updated['name']} by +${delta:g} → ${updated['limit_usd']:.2f}/{updated['limit_period']}"
+                self.answer_callback(cb_id, notice[:180])
+                self.edit_message(
+                    chat_id,
+                    msg_id,
+                    self.render_key_adjust_card(updated, notice=notice),
+                    reply_markup=self.key_adjust_keyboard(updated),
+                )
+            else:
+                self.answer_callback(cb_id, f"Failed: {res.get('error', 'error')[:120]}", show_alert=True)
+
+        elif data.startswith("kadj_p_"):
+            # kadj_p_<sid>_<E|M>
+            rest = data[len("kadj_p_"):]
+            sid, per_code = rest.rsplit("_", 1)
+            period = "EPOCH" if per_code == "E" else "MONTH"
+            res = self.adjust_agent_key(sid, limit_period=period, is_owner_chat=True)
+            if res.get("success"):
+                updated = res["key_entry"]
+                notice = f"Switched {updated['name']} reset period to {period}"
+                self.answer_callback(cb_id, notice[:180])
+                self.edit_message(
+                    chat_id,
+                    msg_id,
+                    self.render_key_adjust_card(updated, notice=notice),
+                    reply_markup=self.key_adjust_keyboard(updated),
+                )
+            else:
+                self.answer_callback(cb_id, f"Failed: {res.get('error', 'error')[:120]}", show_alert=True)
+
+        elif data.startswith("kadj_x_"):
+            # kadj_x_<sid>_<days>
+            rest = data[len("kadj_x_"):]
+            sid, days_str = rest.rsplit("_", 1)
+            days = int(days_str)
+            res = self.adjust_agent_key(sid, expires_days=days, is_owner_chat=True)
+            if res.get("success"):
+                updated = res["key_entry"]
+                notice = f"Set {updated['name']} expiry to {days}d" if days > 0 else f"Cleared expiration on {updated['name']}"
+                self.answer_callback(cb_id, notice[:180])
+                self.edit_message(
+                    chat_id,
+                    msg_id,
+                    self.render_key_adjust_card(updated, notice=notice),
+                    reply_markup=self.key_adjust_keyboard(updated),
+                )
+            else:
+                self.answer_callback(cb_id, f"Failed: {res.get('error', 'error')[:120]}", show_alert=True)
 
         elif data == "menu_tg_bots":
             self.answer_callback(cb_id)
@@ -1510,6 +1806,384 @@ class VeniceTelegramBot:
             budget_usd=budget_usd
         )
 
+    # --- In-Place Key Limit / Period / Expiry Adjustment Engine ---
+
+    def _list_adjustable_keys(self) -> List[Dict[str, Any]]:
+        """Returns active INFERENCE keys & sub-keys merged from Venice API + local vault."""
+        admin_key = self.vault.get_venice_admin_key() or self.vault.get_venice_admin_key(caller_agent=self.bot_agent_name)
+        client = self._get_venice_client(caller_agent=self.bot_agent_name)
+        known_bots = self.vault.get_agent_bots() or {}
+
+        merged: Dict[str, Dict[str, Any]] = {}
+        for vk in self.vault.get_venice_keys() or []:
+            kid = str(vk.get("id") or "")
+            if kid:
+                merged[kid] = dict(vk, _is_remote=not kid.startswith("vk_"))
+
+        if admin_key:
+            r_res = client.list_keys(admin_key=admin_key)
+            if r_res.get("success"):
+                for rk in r_res.get("keys", []) or []:
+                    kid = str(rk.get("id") or "")
+                    if not kid:
+                        continue
+                    prev = merged.get(kid, {})
+                    comb = dict(prev)
+                    comb.update(rk)
+                    if prev.get("agent") and not comb.get("agent"):
+                        comb["agent"] = prev["agent"]
+                    comb["_is_remote"] = True
+                    merged[kid] = comb
+
+        out: List[Dict[str, Any]] = []
+        for kid, k in merged.items():
+            if str(k.get("status", "ACTIVE")).upper() == "REVOKED":
+                continue
+            ktype = str(k.get("apiKeyType") or "INFERENCE").upper()
+            if ktype != "INFERENCE":
+                continue
+            lims = k.get("consumptionLimits") or k.get("consumptionLimit") or {}
+            lim_val = lims.get("usd")
+            used_p = float(((k.get("currentPeriodUsage") or {}).get("usd")) or 0.0)
+            used_7d = float((((k.get("usage") or {}).get("trailingSevenDays") or {}).get("usd")) or 0.0)
+            last6 = str(k.get("last6Chars") or "").strip()
+            masked = f"...{last6}" if last6 else (f"{kid[:4]}..{kid[-4:]}" if len(kid) >= 8 else kid)
+            out.append({
+                "id": kid,
+                "short_id": kid[:8],
+                "name": str(k.get("description") or "Venice Key"),
+                "agent": AgentInferenceReporter.infer_agent_from_key(k, known_bots),
+                "key_type": ktype,
+                "limit_usd": round(float(lim_val), 2) if lim_val not in (None, "") else None,
+                "limit_period": str(k.get("limitPeriod") or "MONTH").upper(),
+                "used_usd": round(used_p, 4),
+                "used_7d_usd": round(used_7d, 4),
+                "expires_at": k.get("expiresAt") or k.get("expires_at"),
+                "masked": masked,
+                "is_remote": bool(k.get("_is_remote", False)),
+            })
+
+        # Include local-only subkeys not already represented in merged keys
+        for sk in self.vault.get_subkeys() or []:
+            sk_id = str(sk.get("id") or sk.get("subkey_id") or "")
+            if not sk_id or sk_id in merged or str(sk.get("status", "ACTIVE")).upper() == "REVOKED":
+                continue
+            out.append({
+                "id": sk_id,
+                "short_id": sk_id[:8],
+                "name": str(sk.get("label") or sk.get("name") or "Sub-Key"),
+                "agent": AgentInferenceReporter.canonical_agent_name(sk.get("assigned_agent") or sk.get("target_agent")),
+                "key_type": "INFERENCE",
+                "limit_usd": round(float(sk.get("budget_usd") or 0.0), 2) or None,
+                "limit_period": "EPOCH" if str(sk.get("limit_period") or sk.get("period") or "").upper() in ("DAY", "EPOCH") else "MONTH",
+                "used_usd": round(float(sk.get("spent_usd") or 0.0), 4),
+                "used_7d_usd": round(float(sk.get("spent_usd") or 0.0), 4),
+                "expires_at": sk.get("expires_at"),
+                "masked": f"{sk_id[:4]}..{sk_id[-4:]}" if len(sk_id) >= 8 else sk_id,
+                "is_remote": False,
+            })
+
+        out.sort(key=lambda x: (x["used_usd"], x["used_7d_usd"], x["limit_usd"] or 0.0), reverse=True)
+        return out
+
+    def _resolve_key_from_query(self, query_str: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Matches a key by ID, 8-char short_id, agent slug, or fuzzy description."""
+        if not query_str:
+            return None
+        q = str(query_str).strip().lower().lstrip("@")
+        if not q:
+            return None
+        keys = self._list_adjustable_keys()
+        for k in keys:
+            if k["id"].lower() == q or k["short_id"].lower() == q:
+                return k
+        for k in keys:
+            if k["agent"].lower() == q or k["name"].lower() == q:
+                return k
+        q_norm = q.replace("_", "-")
+        for k in keys:
+            if q_norm in k["agent"].lower().replace("_", "-") or q_norm in k["name"].lower().replace("_", "-"):
+                return k
+        return None
+
+    def adjust_agent_key(
+        self,
+        key_id_or_query: str,
+        limit_usd: Optional[float] = None,
+        limit_period: Optional[str] = None,
+        delta_usd: Optional[float] = None,
+        expires_days: Optional[int] = None,
+        description: Optional[str] = None,
+        is_owner_chat: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Updates an existing key's budget limit, reset period, or expiration in-place
+        via PATCH /api/v1/api_keys + local vault/allocation synchronization.
+        """
+        target = self._resolve_key_from_query(key_id_or_query)
+        if not target:
+            return {"success": False, "error": f"Could not find an active Inference key matching '{key_id_or_query}'."}
+
+        new_limit = limit_usd
+        if delta_usd is not None:
+            base = float(target.get("limit_usd") or 0.0)
+            new_limit = round(max(0.05, base + float(delta_usd)), 2)
+
+        new_period = VeniceClient.normalize_limit_period(limit_period) if limit_period else target["limit_period"]
+
+        guard_res = self.guard.validate_key_update(
+            caller_agent=self.bot_agent_name,
+            key_type=target["key_type"],
+            budget_usd=new_limit,
+            is_owner_chat=is_owner_chat,
+        )
+        if not guard_res.allowed:
+            return {"success": False, "error": guard_res.reason, "abuse_detected": True}
+
+        final_limit = guard_res.sanitized_budget if new_limit is not None else target.get("limit_usd")
+
+        # Keep embedded rate tag in description accurate (e.g. 'sprayland (M Tier $3/day)' -> '$4/day')
+        final_desc = description
+        if not final_desc and final_limit is not None:
+            per_tag = "day" if new_period == "EPOCH" else "mo"
+            updated_desc = re.sub(
+                r"\$[0-9]+(?:\.[0-9]+)?\s*/\s*(?:day|d|epoch|mo|month)",
+                f"${final_limit:g}/{per_tag}",
+                target["name"],
+                flags=re.IGNORECASE,
+            )
+            if updated_desc != target["name"]:
+                final_desc = updated_desc
+
+        update_exp = expires_days is not None
+        new_exp_iso: Optional[str] = target.get("expires_at")
+        if expires_days is not None:
+            if int(expires_days) <= 0:
+                new_exp_iso = None
+            else:
+                exp_dt = datetime.now(timezone.utc) + timedelta(days=int(expires_days))
+                new_exp_iso = exp_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+        admin_key = self.vault.get_venice_admin_key() or self.vault.get_venice_admin_key(caller_agent=self.bot_agent_name)
+        client = self._get_venice_client(caller_agent=self.bot_agent_name)
+
+        if target.get("is_remote") and admin_key:
+            patch_kwargs: Dict[str, Any] = {
+                "key_id": target["id"],
+                "limit_usd": final_limit,
+                "limit_period": new_period,
+                "description": final_desc,
+                "admin_key": admin_key,
+            }
+            if update_exp:
+                patch_kwargs["expires_at"] = new_exp_iso
+            r_upd = client.update_key(**patch_kwargs)
+            if not r_upd.get("success"):
+                return {"success": False, "error": r_upd.get("error", "Venice PATCH /api_keys failed")}
+
+        self.vault.sync_updated_key_limits(
+            key_id=target["id"],
+            limit_usd=final_limit,
+            limit_period=new_period,
+            description=final_desc,
+            expires_at=new_exp_iso,
+            update_expires=update_exp,
+            target_agent=target["agent"],
+        )
+
+        updated_entry = dict(target)
+        updated_entry["limit_usd"] = final_limit
+        updated_entry["limit_period"] = new_period
+        if final_desc:
+            updated_entry["name"] = final_desc
+        if update_exp:
+            updated_entry["expires_at"] = new_exp_iso
+
+        return {
+            "success": True,
+            "key_entry": updated_entry,
+            "warning": guard_res.warning,
+        }
+
+    def _parse_key_adjust_intent(self, chat_id: str, text: str) -> Optional[Dict[str, Any]]:
+        """
+        Detects natural-language key limit/period/expiration adjustment requests AND
+        conversational follow-ups ('no keep the request the same, we want to update it to have $4/day now').
+        """
+        t = text.strip()
+        low = t.lower()
+
+        # Do not hijack explicit create/mint requests unless the user explicitly says 'keep ... same' / 'update'
+        is_explicit_create = any(
+            w in low for w in ("make a key", "create a key", "new key", "mint key", "mint a key", "mint allocation")
+        ) and not any(w in low for w in ("keep the request", "keep it the same", "instead", "update "))
+        if is_explicit_create:
+            return None
+
+        # Extract period (/day, daily, epoch, /month, monthly)
+        period: Optional[str] = None
+        if re.search(r"(?:/\s*(?:day|d|epoch)\b|\b(?:per\s+day|a\s+day|daily|each\s+day|epoch)\b)", low):
+            period = "EPOCH"
+        elif re.search(r"(?:/\s*(?:mo|month)\b|\b(?:per\s+month|a\s+month|monthly|each\s+month)\b)", low):
+            period = "MONTH"
+
+        # Extract delta (+$2, bump by 5, increase by $1)
+        delta_usd: Optional[float] = None
+        m_delta = re.search(r"(?:\+\s*\$?([0-9]+(?:\.[0-9]+)?)|\b(?:bump|increase|raise|add)\s+(?:it\s+)?(?:by\s+)?\$?([0-9]+(?:\.[0-9]+)?))", low)
+        if m_delta and "to " not in low:
+            val_s = m_delta.group(1) or m_delta.group(2)
+            if val_s:
+                delta_usd = float(val_s)
+
+        # Extract absolute budget ($4, 4/day, 4 per day, 4 usd, 4 dollars, to 4)
+        budget_usd: Optional[float] = None
+        if delta_usd is None:
+            for pat in (
+                r"\$([0-9]+(?:\.[0-9]+)?)",
+                r"\b([0-9]+(?:\.[0-9]+)?)\s*/\s*(?:day|d|epoch|mo|month)\b",
+                r"\b([0-9]+(?:\.[0-9]+)?)\s*(?:per\s+day|a\s+day|daily|per\s+month|monthly|usd|dollars?|bucks?)\b",
+                r"\b(?:to|have|cap|limit)\s+\$?([0-9]+(?:\.[0-9]+)?)\b",
+            ):
+                m_b = re.search(pat, low)
+                if m_b:
+                    budget_usd = float(m_b.group(1))
+                    break
+
+        update_verbs = (
+            "update ", "adjust ", "change ", "modify ", "set ", "cap ", "limit ",
+            "bump ", "increase ", "raise ", "lower ", "reduce ", "keep the request",
+            "keep it the same", "make it ", "switch ",
+        )
+        has_update_cue = any(v in low or low.startswith(v.strip()) for v in update_verbs)
+        has_rate_expr = (budget_usd is not None and period is not None) or (delta_usd is not None)
+
+        if not has_update_cue and not has_rate_expr:
+            return None
+
+        # Resolve target key from message text OR rolling chat session / recent user turn
+        keys = self._list_adjustable_keys()
+        matched_key: Optional[Dict[str, Any]] = None
+        low_norm = low.replace("_", "-")
+        # Sort candidate names longest-first so 'poa-domains' matches before 'poa'
+        for k in sorted(keys, key=lambda x: len(x["agent"]), reverse=True):
+            ag_l = k["agent"].lower().replace("_", "-")
+            nm_l = re.sub(r"\s*\([^)]*\)", "", k["name"]).strip().lower().replace("_", "-")
+            if (ag_l and ag_l != "shared" and re.search(rf"\b{re.escape(ag_l)}\b", low_norm)) or (
+                nm_l and len(nm_l) >= 3 and re.search(rf"\b{re.escape(nm_l)}\b", low_norm)
+            ) or (k["short_id"].lower() in low):
+                matched_key = k
+                break
+
+        sess = self.vault.get_chat_session(chat_id)
+        if not matched_key:
+            # Check session's last_key_id or last_target_agent
+            if sess.get("last_key_id"):
+                matched_key = self._resolve_key_from_query(sess["last_key_id"])
+            if not matched_key and sess.get("last_target_agent"):
+                matched_key = self._resolve_key_from_query(sess["last_target_agent"])
+            # Also scan recent turns in case the prior message named the key
+            if not matched_key:
+                for turn in reversed(sess.get("turns") or []):
+                    t_prev = str(turn.get("content") or "").lower().replace("_", "-")
+                    for k in keys:
+                        ag_l = k["agent"].lower().replace("_", "-")
+                        if ag_l and ag_l != "shared" and re.search(rf"\b{re.escape(ag_l)}\b", t_prev):
+                            matched_key = k
+                            break
+                    if matched_key:
+                        break
+
+        # Require either a matched key OR a budget/delta/explicit adjust cue
+        if not matched_key and budget_usd is None and delta_usd is None and "adjust" not in low and "limit" not in low:
+            return None
+
+        return {
+            "matched_key": matched_key,
+            "budget_usd": budget_usd,
+            "delta_usd": delta_usd,
+            "period": period,
+        }
+
+    def _execute_key_adjust_intent(self, chat_id: str, intent: Dict[str, Any]) -> None:
+        matched_key = intent.get("matched_key")
+        budget_usd = intent.get("budget_usd")
+        delta_usd = intent.get("delta_usd")
+        period = intent.get("period")
+
+        # Case 1: Target key resolved + new budget/delta/period supplied -> apply in-place!
+        if matched_key and (budget_usd is not None or delta_usd is not None or period is not None):
+            res = self.adjust_agent_key(
+                matched_key["id"],
+                limit_usd=budget_usd,
+                limit_period=period,
+                delta_usd=delta_usd,
+                is_owner_chat=True,
+            )
+            if res.get("success"):
+                updated = res["key_entry"]
+                self.vault.update_chat_session(
+                    chat_id,
+                    last_key_id=updated["id"],
+                    last_key_name=updated["name"],
+                    last_target_agent=updated["agent"],
+                    last_intent="adjust_key",
+                    clear_pending=True,
+                )
+                per_lbl = "day (EPOCH)" if updated["limit_period"] == "EPOCH" else "month (MONTH)"
+                notice = f"Updated {updated['name']} in-place to ${updated['limit_usd']:.2f}/{per_lbl}"
+                if res.get("warning"):
+                    notice += f" ({res['warning']})"
+                txt = self.render_key_adjust_card(updated, notice=notice)
+                self.vault.append_chat_turn(chat_id, "assistant", notice)
+                self.send_message(chat_id, txt, reply_markup=self.key_adjust_keyboard(updated))
+            else:
+                self.send_message(
+                    chat_id,
+                    f"❌ *Could not update key*: `{res.get('error')}`",
+                    reply_markup=self.key_adjust_keyboard(matched_key),
+                )
+            return
+
+        # Case 2: Target key resolved, no budget specified -> open interactive adjustment card!
+        if matched_key:
+            self.vault.update_chat_session(
+                chat_id,
+                last_key_id=matched_key["id"],
+                last_key_name=matched_key["name"],
+                last_target_agent=matched_key["agent"],
+                last_intent="adjust_key",
+            )
+            self.send_message(
+                chat_id,
+                self.render_key_adjust_card(matched_key),
+                reply_markup=self.key_adjust_keyboard(matched_key),
+            )
+            return
+
+        # Case 3: Budget/period specified (e.g. "$4/day"), but no key in context yet -> 1-tap key picker!
+        keys = self._list_adjustable_keys()
+        eff_budget = budget_usd if budget_usd is not None else delta_usd
+        eff_period = period or "EPOCH"
+        self.vault.update_chat_session(
+            chat_id,
+            last_intent="adjust_key_pick",
+            pending_budget_usd=eff_budget,
+            pending_period=eff_period,
+        )
+        if eff_budget:
+            per_word = "day (`EPOCH`)" if eff_period == "EPOCH" else "month (`MONTH`)"
+            txt = (
+                f"🎛️ *Apply `${eff_budget:.2f}` / {per_word}*\n\n"
+                f"Tap which key you want to update in-place (its secret key stays unchanged):"
+            )
+        else:
+            txt = "🎛️ *Select a Key to Adjust Limits & Period:*"
+        self.send_message(
+            chat_id,
+            txt,
+            reply_markup=self.key_picker_keyboard(keys, pending_budget=eff_budget, pending_period=eff_period),
+        )
+
     # --- Plain Text Parsers ---
 
     def _parse_agent_from_text(self, text: str) -> str:
@@ -1549,18 +2223,17 @@ class VeniceTelegramBot:
         return "s"
 
     def _parse_budget_from_text(self, text: str) -> float:
-        m = re.search(r'\$([0-9]+(?:\.[0-9]+)?)', text)
-        if m:
-            try:
-                return float(m.group(1))
-            except Exception:
-                pass
-        m2 = re.search(r'\b([0-9]+(?:\.[0-9]+)?)\s*(?:dollars?|usd|bucks?)\b', text, re.IGNORECASE)
-        if m2:
-            try:
-                return float(m2.group(1))
-            except Exception:
-                pass
+        for pat in (
+            r'\$([0-9]+(?:\.[0-9]+)?)',
+            r'\b([0-9]+(?:\.[0-9]+)?)\s*/\s*(?:day|d|epoch|mo|month)\b',
+            r'\b([0-9]+(?:\.[0-9]+)?)\s*(?:dollars?|usd|bucks?|per\s+day|a\s+day|daily|per\s+month|monthly)\b',
+        ):
+            m = re.search(pat, text, re.IGNORECASE)
+            if m:
+                try:
+                    return float(m.group(1))
+                except Exception:
+                    pass
         return 5.0
 
     def _parse_count_from_text(self, text: str) -> int:
@@ -1578,15 +2251,23 @@ class VeniceTelegramBot:
         t_info = MODEL_TIER_MAPPING.get(tier, {})
         res = self.provision_agent_key(agent=agent, tier=tier, budget_usd=budget)
         if res.get("success"):
-            key_id = res.get("key_id")
+            key_id = str(res.get("key_id") or "")
             raw_key = res.get("api_key")
             act_budget = res.get("budget_usd", budget)
+            self.vault.update_chat_session(
+                chat_id,
+                last_key_id=key_id,
+                last_key_name=f"{agent} ({tier.upper()} Tier)",
+                last_target_agent=agent,
+                last_intent="make_key",
+                clear_pending=True,
+            )
             txt = (
                 f"✅ *Agent Key Successfully Provisioned!*\n\n"
                 f"• *Target Agent*: `{agent}`\n"
                 f"• *Model Quality Tier*: `{tier.upper()}` ({t_info.get('label')})\n"
                 f"• *Default Model*: `{t_info.get('default_model')}`\n"
-                f"• *Monthly Budget Cap*: `${act_budget:.2f} USD`\n"
+                f"• *Budget Cap*: `${act_budget:.2f} USD`\n"
                 f"• *Key ID*: `{key_id}`\n\n"
                 f"🔑 *API Key*:\n`{raw_key}`\n\n"
                 f"Registered in local vault with Tier `{tier.upper()}` model gating enforced."
@@ -1596,7 +2277,10 @@ class VeniceTelegramBot:
 
             kb = {
                 "inline_keyboard": [
-                    [{"text": f"🚀 Deploy to {agent}", "callback_data": f"deploy_key_{key_id}"}],
+                    [
+                        {"text": f"✏️ Adjust Cap / Daily", "callback_data": f"kadj_pick_{key_id[:8]}"},
+                        {"text": f"🚀 Deploy to {agent}", "callback_data": f"deploy_key_{key_id[:36]}"},
+                    ],
                     [{"text": f"⚡ Test Tier {tier.upper()} Inference", "callback_data": f"infer_run_{tier}"}],
                     [{"text": "🔑 View All Keys", "callback_data": "menu_keys"}],
                     [{"text": "« Main Dashboard", "callback_data": "menu_main"}]
@@ -1898,6 +2582,13 @@ class VeniceTelegramBot:
             self.send_message(chat_id, self.render_self_improve_text(), reply_markup=self.self_improve_keyboard())
             return
 
+        # Intent 0.5: Stateful Key Limit / Period / Expiry Update & Follow-Up ("update sprayland to 4/day", "update it to have $4/day now")
+        adj_intent = self._parse_key_adjust_intent(chat_id, text)
+        self.vault.append_chat_turn(chat_id, "user", text)
+        if adj_intent is not None:
+            self._execute_key_adjust_intent(chat_id, adj_intent)
+            return
+
         # Intent 1: Mint Allocation / Cloud DNS link
         if any(w in t for w in ["mint key", "mint a key", "mint allocation", "claim link", "allocation link"]) or (t.startswith("mint ") and "key" in t):
             agent = self._parse_agent_from_text(t)
@@ -1971,14 +2662,31 @@ class VeniceTelegramBot:
             self.send_message(chat_id, txt, reply_markup=self.main_menu_keyboard())
             return
 
-        ai_prompt = (
-            f"You are v3n15PE_bot, the autonomous agent assistant and fleet controller for the Venice Key Manager. "
-            f"You assist the user with Venice.ai API keys, model quality tiers (XS to XL), Cloud DNS key allocation links "
-            f"(venice.vmu.cash/claim/...), USD/DIEM balance tracking, fleet nodes (Local Host, mcmini), and service management.\n\n"
-            f"User asked: {text}\n\n"
-            f"Answer concisely in friendly Markdown. If they asked about creating keys, remind them they can type 'make a key for hermes-music' or /make_key."
+        sess = self.vault.get_chat_session(chat_id)
+        active_ctx = ""
+        if sess.get("last_key_name") or sess.get("last_target_agent"):
+            active_ctx = f"Last active key in this chat: {sess.get('last_key_name') or sess.get('last_target_agent')}. "
+
+        sys_prompt = (
+            "You are v3n15PE_bot, the concise Telegram controller for Venice Key Manager. "
+            "Never output internal reasoning or meta-commentary — speak directly to the user in 2-4 short Markdown sentences. "
+            f"{active_ctx}"
+            "Remind them they can say things like `update sprayland to $4/day`, `make a key for hermes-music tier s`, "
+            "or tap the buttons below."
         )
-        res = client.test_inference(prompt=ai_prompt, model="deepseek-v4-flash", max_tokens=300)
+        chat_msgs: List[Dict[str, str]] = [{"role": "system", "content": sys_prompt}]
+        for turn in (sess.get("turns") or [])[-6:]:
+            chat_msgs.append({"role": turn.get("role", "user"), "content": turn.get("content", "")})
+        if not chat_msgs or chat_msgs[-1].get("content") != text:
+            chat_msgs.append({"role": "user", "content": text})
+
+        res = client.test_inference(
+            prompt=text,
+            messages=chat_msgs,
+            model="deepseek-v4-flash",
+            max_tokens=350,
+            disable_thinking=True,
+        )
         self.vault.record_inference_event(
             agent=self.bot_agent_name,
             model="deepseek-v4-flash",
@@ -1988,11 +2696,14 @@ class VeniceTelegramBot:
             success=bool(res.get("success")),
             source="tg_chat",
         )
-        reply = res.get("content") or res.get("reply") or res.get("reasoning")
+        # Strictly use final content only — never expose raw reasoning_content
+        reply = (res.get("content") or "").strip()
+        ctx_kb = self.contextual_chat_keyboard(chat_id)
         if res.get("success") and reply:
+            self.vault.append_chat_turn(chat_id, "assistant", reply)
             if bal_status.get("is_low"):
                 reply += f"\n\n⚠️ _[Venice balance is low: ${bal_status.get('usd', 0):.4f} remaining. Top-up: venice.ai/settings/api]_"
-            self.send_message(chat_id, reply, reply_markup=self.main_menu_keyboard())
+            self.send_message(chat_id, reply, reply_markup=ctx_kb)
         elif res.get("out_of_credits") or res.get("status_code") == 402:
             self.check_and_notify_balance(force=True)
             txt = (
@@ -2044,6 +2755,27 @@ class VeniceTelegramBot:
 
         elif cmd == "/make_key" or cmd == "/create_key" or cmd == "/new_key" or cmd == "/create_subkey":
             self._handle_plain_text_make_key(chat_id, text)
+
+        elif cmd in ("/update_key", "/adjust_key", "/set_limit", "/edit_key"):
+            rest_txt = text.split(maxsplit=1)[1] if len(text.split(maxsplit=1)) > 1 else ""
+            if not rest_txt:
+                keys = self._list_adjustable_keys()
+                self.send_message(
+                    chat_id,
+                    "🎛️ *Select a Key to Adjust Limits & Period:*",
+                    reply_markup=self.key_picker_keyboard(keys),
+                )
+            else:
+                intent = self._parse_key_adjust_intent(chat_id, f"update {rest_txt}")
+                if intent:
+                    self._execute_key_adjust_intent(chat_id, intent)
+                else:
+                    keys = self._list_adjustable_keys()
+                    self.send_message(
+                        chat_id,
+                        "🎛️ *Select a Key to Adjust Limits & Period:*",
+                        reply_markup=self.key_picker_keyboard(keys),
+                    )
 
         elif cmd == "/mint_key" or cmd == "/mint_allocation" or cmd == "/mint":
             self._handle_plain_text_mint_allocation(chat_id, text)
@@ -2179,7 +2911,7 @@ class VeniceTelegramBot:
                 )
                 return
 
-            res = client.test_inference(prompt=prompt, model="deepseek-v4-flash", max_tokens=300)
+            res = client.test_inference(prompt=prompt, model="deepseek-v4-flash", max_tokens=300, disable_thinking=True)
             self.vault.record_inference_event(
                 agent=self.bot_agent_name,
                 model="deepseek-v4-flash",

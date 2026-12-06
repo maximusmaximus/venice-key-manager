@@ -4,9 +4,12 @@ Complies with official Venice.ai REST API specifications.
 """
 
 from datetime import datetime, timedelta, timezone
+import re
 import time
 import requests
 from typing import Dict, Any, List, Optional, Tuple
+
+_UNSET = object()
 
 
 class VeniceClient:
@@ -446,6 +449,70 @@ class VeniceClient:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
+    @staticmethod
+    def normalize_limit_period(period: Optional[str]) -> str:
+        """Maps friendly period aliases (DAY, DAILY, EPOCH, MONTH) to Venice API values."""
+        p = str(period or "MONTH").strip().upper()
+        if p in ("DAY", "DAILY", "EPOCH", "24H", "D"):
+            return "EPOCH"
+        if p in ("MONTH", "MONTHLY", "MO", "M", "30D"):
+            return "MONTH"
+        return p
+
+    def update_key(
+        self,
+        key_id: str,
+        limit_usd: Optional[float] = None,
+        limit_period: Optional[str] = None,
+        description: Optional[str] = None,
+        expires_at: Any = _UNSET,
+        model_privacy: Optional[str] = None,
+        admin_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Updates an existing Venice API key in-place via PATCH /api_keys without rotating
+        or invalidating the deployed secret key string. Requires ADMIN key.
+        """
+        if not key_id or not str(key_id).strip():
+            return {"success": False, "error": "Missing key_id for update"}
+
+        url = f"{self.base_url}/api_keys"
+        try:
+            headers = self._get_headers(key=admin_key, require_admin=True)
+        except ValueError as ve:
+            return {"success": False, "error": str(ve), "requires_admin": True}
+
+        payload: Dict[str, Any] = {"id": str(key_id).strip()}
+        if limit_usd is not None:
+            payload["consumptionLimit"] = {
+                "usd": float(limit_usd) if float(limit_usd) > 0 else None
+            }
+        if limit_period:
+            payload["limitPeriod"] = self.normalize_limit_period(limit_period)
+        if description is not None and str(description).strip():
+            payload["description"] = str(description).strip()
+        if expires_at is not _UNSET:
+            payload["expiresAt"] = expires_at
+        if model_privacy:
+            payload["modelPrivacy"] = str(model_privacy).upper()
+
+        try:
+            resp = requests.patch(url, headers=headers, json=payload, timeout=20)
+            if resp.status_code in (200, 201):
+                body = resp.json() if resp.text else {}
+                key_obj = body.get("data", body) if isinstance(body, dict) else {"id": key_id}
+                return {"success": True, "key": key_obj, "updated_fields": payload}
+            if resp.status_code == 401:
+                return {
+                    "success": False,
+                    "status_code": 401,
+                    "error": "Admin API key required to update key limits.",
+                    "requires_admin": True,
+                }
+            return {"success": False, "status_code": resp.status_code, "error": resp.text}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
     def get_key(self, key_id: str, admin_key: Optional[str] = None) -> Dict[str, Any]:
         """Retrieves details of a specific API key by ID."""
         url = f"{self.base_url}/api_keys/{key_id}"
@@ -496,25 +563,34 @@ class VeniceClient:
 
     def test_inference(
         self,
-        prompt: str,
+        prompt: str = "",
         model: str = "deepseek-v4-flash",
         max_tokens: int = 120,
         temperature: float = 0.7,
-        key: Optional[str] = None
+        key: Optional[str] = None,
+        disable_thinking: bool = False,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
         """
         Executes a light inference request to verify key functionality,
-        latency, and token consumption.
+        latency, and token consumption. When `disable_thinking=True`, disables
+        chain-of-thought reasoning tokens so internal reasoning never leaks into chat.
         """
         url = f"{self.base_url}/chat/completions"
         headers = self._get_headers(key=key, require_admin=False)
 
-        payload = {
+        chat_messages = messages if messages else [{"role": "user", "content": prompt}]
+        payload: Dict[str, Any] = {
             "model": model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": chat_messages,
             "max_tokens": max_tokens,
             "temperature": temperature
         }
+        if disable_thinking:
+            payload["venice_parameters"] = {
+                "disable_thinking": True,
+                "strip_thinking_response": True,
+            }
 
         start_time = time.time()
         try:
@@ -527,9 +603,12 @@ class VeniceClient:
                 message = choice.get("message", {})
                 content = message.get("content") or ""
                 reasoning = message.get("reasoning_content") or ""
+                if disable_thinking and content:
+                    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
                 usage = data.get("usage", {})
                 cost = data.get("cost", {})
-                reply_text = content or reasoning
+                # Never fall back to internal chain-of-thought reasoning when disable_thinking=True
+                reply_text = content if disable_thinking else (content or reasoning)
 
                 return {
                     "success": True,

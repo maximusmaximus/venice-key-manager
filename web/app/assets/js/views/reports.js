@@ -1,6 +1,6 @@
 import {
   h, mount, card, pageHead, stat, kv, badge, yesNo, button, notice,
-  table, field, formValues, fmtUSD, fmtNum, relTime, errorState, skeleton, toast, busy,
+  table, field, formValues, formDialog, fmtUSD, fmtNum, relTime, errorState, skeleton, toast, busy,
 } from '../ui.js';
 
 export async function render(root, ctx) {
@@ -182,6 +182,32 @@ export async function render(root, ctx) {
           schedForm),
       })));
 
+    async function quickAdjustWatchedKey(k) {
+      const curPer = String(k.limit_period || 'MONTH').toUpperCase() === 'EPOCH' ? 'EPOCH' : 'MONTH';
+      const v = await formDialog({
+        title: `Adjust ${k.name} (${k.masked})`,
+        description: 'Updates spend cap and reset period in-place without changing the deployed secret key.',
+        fields: [
+          { name: 'limit_usd', label: 'Spend limit (USD)', type: 'number', value: k.limit || 4, min: 0.05, step: '0.01', required: true },
+          { name: 'limit_period', label: 'Reset period', type: 'select', value: curPer, options: [
+            { value: 'EPOCH', label: 'Daily (EPOCH — resets 00:00 UTC)' },
+            { value: 'MONTH', label: 'Monthly (MONTH)' },
+          ] },
+        ],
+        submitText: 'Update in-place',
+      });
+      if (!v) return;
+      try {
+        const res = await ctx.post('/api/keys/update', {
+          key_id: k.id,
+          limit_usd: Number(v.limit_usd),
+          limit_period: v.limit_period,
+        });
+        toast(res.success ? `Updated ${k.name} to $${Number(v.limit_usd).toFixed(2)}/${v.limit_period}` : (res.error || 'Update failed'), res.success ? 'ok' : 'bad');
+        await load();
+      } catch (err) { toast(err.message, 'bad'); }
+    }
+
     // 2. Key Quota (>=10%) & Expiration Watch Card
     const quotaCols = [
       { label: 'Key', render: (k) => h('span', { class: 'mono', text: `${k.name} (${k.masked})` }) },
@@ -189,6 +215,7 @@ export async function render(root, ctx) {
       { label: 'Quota used', render: (k) => badge(k.pct_used >= 80 ? 'WARN' : 'OK', `${Number(k.pct_used || 0).toFixed(1)}%`) },
       { label: 'Period spend / limit', render: (k) => `${fmtUSD(k.used, 4)} / ${fmtUSD(k.limit, 2)} (${k.limit_period})` },
       { label: 'Remaining', render: (k) => fmtUSD(k.remaining, 4) },
+      { label: 'Actions', cls: 'actions', render: (k) => button('Adjust', () => quickAdjustWatchedKey(k), { size: 'sm' }) },
     ];
 
     const expCols = [

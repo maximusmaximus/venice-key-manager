@@ -126,11 +126,14 @@ export async function render(root, ctx) {
         table([
           { label: 'Description', render: (k) => h('div', null, h('strong', { text: k.description || k.name || '—' }), h('div', { class: 'xsmall muted mono', text: k.id || '' })) },
           { label: 'Type', render: (k) => k.apiKeyType || 'INFERENCE' },
-          { label: 'Tier', render: (k) => String(k.maxModelTier || 'xl').toUpperCase() },
+          { label: 'Cap / Period', render: (k) => {
+            const usdCap = (k.consumptionLimits || {}).usd;
+            return usdCap ? `${fmtUSD(usdCap)} / ${k.limitPeriod || 'MONTH'}` : 'Uncapped';
+          } },
           { label: 'Key', render: (k) => h('span', { class: 'mono', text: k.apiKey_preview || k.last6Chars ? (k.apiKey_preview || `…${k.last6Chars}`) : '—' }) },
           { label: 'Status', render: (k) => badge(k.status || 'ACTIVE') },
-          { label: 'Created', render: (k) => fmtDate(k.createdAt || k.created_at) },
           { label: 'Actions', cls: 'actions', render: (k) => h('div', { class: 'btn-group' },
+            (k.apiKeyType || 'INFERENCE') === 'INFERENCE' ? button('Adjust', () => adjustKey(k), { size: 'sm' }) : null,
             button('Deploy', () => deployKey(k), { size: 'sm' }),
             button('Revoke', () => revokeKey(k), { size: 'sm', variant: 'danger' })) },
         ], keys, { caption: 'Venice keys', empty: emptyState('No keys yet', 'Import an existing Venice key to get started.') }));
@@ -155,6 +158,40 @@ export async function render(root, ctx) {
   }
 
   // ---------------------------------------------------------------- actions
+  async function adjustKey(k) {
+    const curUsd = (k.consumptionLimits || {}).usd ?? '';
+    const curPeriod = String(k.limitPeriod || 'MONTH').toUpperCase() === 'EPOCH' ? 'EPOCH' : 'MONTH';
+    const v = await formDialog({
+      title: `Adjust key limits — ${k.description || k.id}`,
+      description: 'Updates spend cap, reset period (Daily EPOCH vs Monthly), or expiration in-place via PATCH /api_keys without changing the secret key string.',
+      fields: [
+        { name: 'limit_usd', label: 'Spend limit (USD)', type: 'number', value: curUsd, min: 0.05, step: '0.01', required: true },
+        { name: 'limit_period', label: 'Reset period', type: 'select', value: curPeriod, options: [
+          { value: 'EPOCH', label: 'Daily (EPOCH — resets 00:00 UTC)' },
+          { value: 'MONTH', label: 'Monthly (MONTH)' },
+        ] },
+        { name: 'description', label: 'Description (optional)', value: k.description || '' },
+        { name: 'expires_days', label: 'Set expiration in N days (optional, 0 clears)', type: 'number', placeholder: 'Leave blank to keep as-is' },
+      ],
+      submitText: 'Update in-place',
+    });
+    if (!v) return;
+    try {
+      const payload = {
+        key_id: k.id,
+        limit_usd: Number(v.limit_usd),
+        limit_period: v.limit_period,
+        description: v.description || undefined,
+      };
+      if (v.expires_days !== '' && v.expires_days !== null && v.expires_days !== undefined) {
+        payload.expires_days = Number(v.expires_days);
+      }
+      const res = await ctx.post('/api/keys/update', payload);
+      toast(res.success ? `Updated ${k.description || k.id} to $${Number(v.limit_usd).toFixed(2)}/${v.limit_period}` : (res.error || 'Update failed'), res.success ? 'ok' : 'bad');
+      await loadKeys();
+    } catch (err) { toast(err.message, 'bad'); }
+  }
+
   async function deployKey(k) {
     const v = await formDialog({
       title: 'Deploy key to an agent',

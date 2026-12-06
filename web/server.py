@@ -624,7 +624,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             })
 
         if path == "/api/keys":
-            admin_key = self.vault.get_venice_admin_key()
+            admin_key = self.vault.get_venice_admin_key() or self.vault.get_venice_admin_key(caller_agent="v3n15PE_bot")
             remote_res = client.list_keys(admin_key=admin_key) if admin_key else {"keys": []}
             merged = {}
             for k in self.vault.get_venice_keys():
@@ -960,6 +960,32 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
         if path in ("/api/create_key", "/api/keys/import"):
             return self._handle_create_key(body, client)
+
+        if path == "/api/keys/update":
+            key_q = str(body.get("key_id") or body.get("agent") or "").strip()
+            if not key_q:
+                raise HTTPError("Missing key_id or agent name")
+            lim_raw = body.get("limit_usd")
+            lim_val = _to_float(lim_raw, 0.0, "limit_usd") if lim_raw not in (None, "") else None
+            delta_raw = body.get("delta_usd")
+            delta_val = _to_float(delta_raw, 0.0, "delta_usd") if delta_raw not in (None, "") else None
+            per_val = str(body.get("limit_period") or "").strip() or None
+            desc_val = str(body.get("description") or "").strip() or None
+            exp_days_raw = body.get("expires_days")
+            exp_days = _to_int(exp_days_raw, 0, "expires_days") if exp_days_raw not in (None, "") else None
+
+            from telegram.bot import VeniceTelegramBot
+            bot = VeniceTelegramBot(vault=self.vault)
+            res = bot.adjust_agent_key(
+                key_id_or_query=key_q,
+                limit_usd=lim_val,
+                limit_period=per_val,
+                delta_usd=delta_val,
+                expires_days=exp_days,
+                description=desc_val,
+                is_owner_chat=True,
+            )
+            return self._send_json(redact(res), status=200 if res.get("success") else 400)
 
         if path == "/api/revoke_key":
             key_id = str(body.get("key_id", "")).strip()
