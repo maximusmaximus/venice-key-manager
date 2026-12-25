@@ -214,6 +214,46 @@ class TestStatefulKeyAdjustAndButtons(unittest.TestCase):
                 httpd.server_close()
                 DashboardRequestHandler.vault = old_vault
 
+    def test_5_nlp_list_key_names_and_agent_allocation_balance(self):
+        """'List key names' and 'What's the bal poa swap token allocation?' return live data without chat AI."""
+        self.vault.mint_allocation(
+            label="poaswap (M Tier Main)",
+            target_agent="poaswap",
+            allocated_keys_count=1,
+            quality_tier="m",
+            budget_usd=10.0,
+            limit_period="DAY",
+        )
+        poaswap_key = {
+            "id": "99043dfe-29c7-4b3f-8939-5a167dc638eb",
+            "apiKeyType": "INFERENCE",
+            "description": "poaswap (M Tier Main)",
+            "last6Chars": "1NQm70",
+            "limitPeriod": "EPOCH",
+            "consumptionLimits": {"usd": 10.0},
+            "currentPeriodUsage": {"usd": "0.0387"},
+            "usage": {"trailingSevenDays": {"usd": "0.1684"}},
+        }
+        bot = VeniceTelegramBot(vault=self.vault)
+        sent = []
+        bot.send_message = lambda cid, txt, reply_markup=None, parse_mode="Markdown": (
+            sent.append({"text": txt, "kb": reply_markup}) or {"ok": True}
+        )
+
+        with patch.object(VeniceClient, "list_keys", return_value={"success": True, "keys": [dict(self.spray_key), poaswap_key]}), \
+             patch.object(VeniceClient, "test_inference", side_effect=AssertionError("Should not fall back to chat AI")):
+            # 1. 'List key names' -> live key inventory
+            bot.handle_message({"chat": {"id": MOCK_CHAT}, "text": "List key names"})
+            self.assertIn("Active Venice Key Names (2 Inference keys)", sent[-1]["text"])
+            self.assertIn("sprayland (M Tier $3/day)", sent[-1]["text"])
+            self.assertIn("poaswap (M Tier Main)", sent[-1]["text"])
+
+            # 2. 'What's the bal poa swap token allocation?' -> live poaswap keys + allocation
+            bot.handle_message({"chat": {"id": MOCK_CHAT}, "text": "What's the bal poa swap token allocation?"})
+            self.assertIn("Live Keys & Allocations for `poaswap`", sent[-1]["text"])
+            self.assertIn("...1NQm70", sent[-1]["text"])
+            self.assertIn("Cloud DNS Allocations", sent[-1]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

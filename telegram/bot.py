@@ -2420,6 +2420,140 @@ class VeniceTelegramBot:
             txt = "🎟️ *Agent Sub-Keys*: No sub-keys currently recorded. Type `make a key for hermes-music` to create one!"
         self.send_message(chat_id, txt, reply_markup=self.back_to_main_keyboard())
 
+    def _handle_live_keys_list_command(self, chat_id: str, filter_agent: Optional[str] = None):
+        """Lists live Venice API keys + local vault keys/sub-keys with real spend & cap data."""
+        keys = self._list_adjustable_keys()
+        if filter_agent:
+            fq = filter_agent.lower().replace(" ", "").replace("_", "-")
+            keys = [
+                k for k in keys
+                if fq in k["agent"].lower().replace("_", "-")
+                or fq in k["name"].lower().replace(" ", "").replace("_", "-")
+            ]
+
+        if not keys:
+            msg = (
+                f"🔑 *No active Inference keys found matching `{filter_agent}`.*"
+                if filter_agent
+                else "🔑 *No active Inference keys found.*\nUse `make a key for <agent>` to create one."
+            )
+            self.send_message(chat_id, msg, reply_markup=self.contextual_chat_keyboard(chat_id))
+            return
+
+        hdr = f"🔑 *Active Venice Keys for `{filter_agent}` ({len(keys)})*" if filter_agent else f"🔑 *Active Venice Key Names ({len(keys)} Inference keys)*"
+        lines = [hdr, ""]
+        for k in keys[:20]:
+            safe_n = str(k["name"]).replace("`", "'").replace("*", "").replace("_", "-")
+            cap = f"${k['limit_usd']:g}/{k['limit_period']}" if k.get("limit_usd") else "Uncapped"
+            used = float(k.get("used_usd") or 0.0)
+            used7 = float(k.get("used_7d_usd") or 0.0)
+            lines.append(f"• *{safe_n}* (`{k['masked']}`) — `{cap}` · used `${used:.2f}` (7d `${used7:.2f}`)")
+        if len(keys) > 20:
+            lines.append(f"\n_…and {len(keys) - 20} more keys (tap Adjust Any Key or view `#/keys` on Web)._")
+
+        kb = {
+            "inline_keyboard": [
+                [
+                    {"text": "✏️ Adjust Any Key", "callback_data": "kadj_menu"},
+                    {"text": "➕ Provision Key", "callback_data": "wiz_key_agent"},
+                ],
+                [
+                    {"text": "📈 Full Report", "callback_data": "menu_report"},
+                    {"text": "« Main Dashboard", "callback_data": "menu_main"},
+                ],
+            ]
+        }
+        self.send_message(chat_id, "\n".join(lines), reply_markup=kb)
+
+    def _match_agent_in_query(self, text: str) -> Optional[str]:
+        """Detects a known project/agent slug even when written with spaces (e.g. 'poa swap' -> 'poaswap')."""
+        low = text.lower()
+        compact = re.sub(r"[\s_\-]+", "", low)
+        aliases = [
+            ("poaswap", "poaswap"),
+            ("poadomains", "poa-domains"),
+            ("podomains", "poa-domains"),
+            ("sprayland", "sprayland"),
+            ("hermesmusic", "hermes-music"),
+            ("songprocessor", "hermes-music"),
+            ("bootlegillustrator", "bootlegIllustrator_bot"),
+            ("dawagent", "dawagent"),
+            ("sp2a", "sp2a"),
+            ("allegory", "allegory"),
+            ("grokbot", "grokbot"),
+        ]
+        for needle, canon in aliases:
+            if needle in compact:
+                return canon
+        for k in self._list_adjustable_keys():
+            ag = str(k.get("agent") or "")
+            ag_compact = re.sub(r"[\s_\-]+", "", ag.lower())
+            if ag_compact and len(ag_compact) >= 4 and ag_compact != "shared" and ag_compact in compact:
+                return ag
+        return None
+
+    def _handle_agent_allocation_balance_query(self, chat_id: str, agent: str):
+        """Returns live Venice key spend/caps and vault allocations for a specific agent."""
+        ag_compact = re.sub(r"[\s_\-]+", "", agent.lower())
+        keys = [
+            k for k in self._list_adjustable_keys()
+            if ag_compact in re.sub(r"[\s_\-]+", "", k["agent"].lower())
+            or ag_compact in re.sub(r"[\s_\-]+", "", k["name"].lower())
+        ]
+        allocs = [
+            a for a in (self.vault.get_allocations(include_secret=False) or [])
+            if ag_compact in re.sub(r"[\s_\-]+", "", str(a.get("target_agent") or "").lower())
+            or ag_compact in re.sub(r"[\s_\-]+", "", str(a.get("label") or "").lower())
+        ]
+
+        lines = [f"📊 *Live Keys & Allocations for `{agent}`*", ""]
+        if keys:
+            lines.append("*Active Venice Keys:*")
+            for k in keys[:8]:
+                safe_n = str(k["name"]).replace("`", "'").replace("*", "").replace("_", "-")
+                cap = f"${k['limit_usd']:g} {k['limit_period']}" if k.get("limit_usd") else "Uncapped"
+                rem = max(0.0, float(k["limit_usd"]) - float(k["used_usd"])) if k.get("limit_usd") else None
+                rem_s = f" · rem `${rem:.4f}`" if rem is not None else ""
+                lines.append(f"• *{safe_n}* (`{k['masked']}`): `${k['used_usd']:.4f} / {cap}`{rem_s} (7d `${k['used_7d_usd']:.4f}`)")
+        else:
+            lines.append("• No active Venice keys matched.")
+
+        lines.append("")
+        if allocs:
+            lines.append("*Cloud DNS Allocations:*")
+            for al in allocs[:6]:
+                safe_l = str(al.get("label") or al.get("target_agent") or "Allocation").replace("`", "'").replace("*", "").replace("_", "-")
+                clm = int(al.get("claimed_keys_count", 0) or 0)
+                tot = int(al.get("allocated_keys_count", 1) or 1)
+                bud = float(al.get("budget_usd", 0.0) or 0.0)
+                per = str(al.get("limit_period") or "MONTH").upper()
+                st = str(al.get("status") or "ACTIVE").upper()
+                lines.append(f"• *{safe_l}* `[{st}]` — `${bud:g}/{per}` · Claims `{clm}/{tot}`")
+        else:
+            lines.append("• No Cloud DNS allocations recorded for this agent.")
+
+        rows: List[List[Dict[str, str]]] = []
+        if keys:
+            top = keys[0]
+            self.vault.update_chat_session(
+                chat_id,
+                last_key_id=top["id"],
+                last_key_name=top["name"],
+                last_target_agent=top["agent"],
+                last_intent="inspect_agent",
+            )
+            rows.append([
+                {"text": f"✏️ Adjust {top['agent']}", "callback_data": f"kadj_pick_{top['short_id']}"},
+                {"text": "🌐 All Allocations", "callback_data": "menu_allocations"},
+            ])
+        else:
+            rows.append([{"text": "🌐 All Allocations", "callback_data": "menu_allocations"}])
+        rows.append([
+            {"text": "📈 Full Report", "callback_data": "menu_report"},
+            {"text": "« Main Dashboard", "callback_data": "menu_main"},
+        ])
+        self.send_message(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": rows})
+
     def _handle_allocations_command(self, chat_id: str):
         allocations = self.vault.get_allocations()
         if allocations:
@@ -2611,7 +2745,20 @@ class VeniceTelegramBot:
             self._execute_plain_text_make_key(chat_id, agent, tier, budget)
             return
 
-        # Intent 3: Balance & Quota Inquiry
+        # Intent 3: Agent-Specific Allocation / Balance Inquiry ("What's the bal poa swap token allocation?")
+        matched_ag = self._match_agent_in_query(t)
+        is_bal_or_alloc = any(
+            w in t for w in ["allocation", "allocations", "balance", "bal ", " bal", "credits", "quota", "spend", "limit"]
+        )
+        if matched_ag and is_bal_or_alloc:
+            self._handle_agent_allocation_balance_query(chat_id, matched_ag)
+            return
+
+        if any(w in t for w in ["show allocations", "list allocations", "my allocations", "view allocations"]):
+            self._handle_allocations_command(chat_id)
+            return
+
+        # Intent 3.5: Account-Wide Balance & Quota Inquiry
         if any(w in t for w in ["balance", "credits", "how much money", "funds", "diem", "how much do i have"]):
             self._handle_balance_command(chat_id)
             return
@@ -2621,8 +2768,15 @@ class VeniceTelegramBot:
             self._handle_service_status_command(chat_id)
             return
 
-        # Intent 5: List Keys / View Keys
-        if any(w in t for w in ["list keys", "show keys", "view keys", "my keys", "all keys", "subkeys", "show subkeys"]):
+        # Intent 5: List Keys / Key Names / View Keys (live Venice API + vault)
+        if any(w in t for w in [
+            "list key names", "key names", "list keys", "show keys", "view keys",
+            "my keys", "all keys", "what keys", "which keys", "active keys",
+        ]):
+            self._handle_live_keys_list_command(chat_id, filter_agent=matched_ag)
+            return
+
+        if any(w in t for w in ["subkeys", "show subkeys", "list subkeys"]):
             self._handle_subkeys_command(chat_id)
             return
 
